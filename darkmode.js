@@ -19,6 +19,7 @@
 
   const DEFAULT_CONFIG = {
     enabled: false,
+    applyAll: false,
     mode: 'smart', // 'smart' | 'amoled' | 'dim'
     brightness: 100,
     contrast: 100,
@@ -2265,9 +2266,9 @@
       return { active: matchedSite.value === 'on', source: 'site', matchedKey: matchedSite.key };
     }
 
-    // Priority 3: Optional automation (System Dark, Night Schedule); by default does nothing
-    let globalActive = false;
-    if (config.followSystem) {
+    // Priority 3: Global auto-apply ("Apply to all sites & pages") or optional automation
+    let globalActive = Boolean(config.applyAll);
+    if (!globalActive && config.followSystem) {
       try {
         if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
           globalActive = true;
@@ -2647,16 +2648,30 @@
       pageRules: { ...(currentConfig.pageRules || {}) }
     };
 
-    if (pageKey && updatedConfig.pageRules[pageKey]) {
-      delete updatedConfig.pageRules[pageKey];
+    // Clear all page rules and subdomain rules under this primary domain
+    for (const key of Object.keys(updatedConfig.pageRules)) {
+      try {
+        const parsed = new URL(key);
+        if (getMainDomain(parsed.hostname) === mainDomain) {
+          delete updatedConfig.pageRules[key];
+        }
+      } catch {}
     }
-    const existingSite = findSiteRule(updatedConfig.siteRules, hostKey);
-    const targetDomain = existingSite ? existingSite.key : mainDomain;
-    updatedConfig.siteRules[targetDomain] = nextActive ? 'on' : 'off';
+    for (const key of Object.keys(updatedConfig.siteRules)) {
+      if (getMainDomain(key) === mainDomain || key.toLowerCase() === mainDomain) {
+        delete updatedConfig.siteRules[key];
+      }
+    }
+
+    if (!nextActive) {
+      updatedConfig.siteRules[mainDomain] = 'off';
+    } else if (!updatedConfig.applyAll || isNativeDark) {
+      updatedConfig.siteRules[mainDomain] = 'on';
+    }
 
     currentConfig = updatedConfig;
     applyDarkMode(nextActive, updatedConfig);
-    showToast(nextActive ? `Dark Mode: ON (${targetDomain})` : `Dark Mode: OFF (${targetDomain})`);
+    showToast(nextActive ? `Dark Mode: ON (${mainDomain})` : `Dark Mode: OFF (${mainDomain})`);
 
     try {
       await chrome.storage.local.set({ [STORAGE_KEY]: updatedConfig });

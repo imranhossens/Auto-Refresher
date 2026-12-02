@@ -1021,27 +1021,52 @@ document.addEventListener("keydown", (e) => {
 });
 
 // --- Tab Switching Logic ---
+const tabsNav = document.querySelector(".tabs-nav");
+const tabIndicator = document.querySelector(".tab-nav-indicator");
 const tabButtons = document.querySelectorAll(".tab-nav-btn");
 const tabContents = document.querySelectorAll(".tab-content");
 
-function activateTab(targetId) {
+function updateTabIndicator(instant = false) {
+  if (!tabsNav || !tabIndicator) return;
+  const activeBtn = tabsNav.querySelector(".tab-nav-btn.active");
+  if (!activeBtn) return;
+  tabsNav.classList.add("has-indicator");
+  if (instant) {
+    tabIndicator.style.transition = "none";
+  }
+  tabIndicator.style.width = `${activeBtn.offsetWidth}px`;
+  tabIndicator.style.transform = `translate3d(${activeBtn.offsetLeft}px, 0, 0)`;
+  tabIndicator.classList.add("is-ready");
+  if (instant) {
+    tabIndicator.getBoundingClientRect();
+    tabIndicator.style.transition = "";
+  }
+}
+
+function activateTab(targetId, instant = false) {
   tabButtons.forEach((b) => b.classList.toggle("active", b.dataset.tab === targetId));
   tabContents.forEach((c) => c.classList.toggle("hidden", c.id !== targetId));
+  requestAnimationFrame(() => updateTabIndicator(instant));
 }
 
 tabButtons.forEach((btn) => {
   btn.addEventListener("click", () => {
     const target = btn.dataset.tab;
-    activateTab(target);
+    activateTab(target, false);
     chrome.storage.local.set({ activeTabId: target });
   });
 });
+
+window.addEventListener("resize", () => updateTabIndicator(true), { passive: true });
+requestAnimationFrame(() => updateTabIndicator(true));
 
 async function restoreActiveTab() {
   try {
     const { activeTabId } = await chrome.storage.local.get("activeTabId");
     if (activeTabId && document.getElementById(activeTabId)) {
-      activateTab(activeTabId);
+      activateTab(activeTabId, true);
+    } else {
+      updateTabIndicator(true);
     }
   } catch (err) {
     console.error("Error restoring active tab:", err);
@@ -1284,9 +1309,12 @@ async function initTabReload() {
     window.close();
   }
 
-  // Load active tab info & dynamic counts
-  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const allWindowTabs = await chrome.tabs.query({ currentWindow: true });
+  // Load active tab info, dynamic counts, and settings in parallel for 0ms perceived latency
+  const [[activeTab], allWindowTabs, settings] = await Promise.all([
+    chrome.tabs.query({ active: true, currentWindow: true }),
+    chrome.tabs.query({ currentWindow: true }),
+    chrome.storage.local.get(['bypassCache', 'clickBehavior'])
+  ]);
   
   // 1. Update Selected Tabs Count
   const selectedTabs = allWindowTabs.filter(t => t.highlighted);
@@ -1313,8 +1341,7 @@ async function initTabReload() {
     btnReloadDomain.disabled = true;
   }
   
-  // 3. Load settings from storage & render Target Links UI
-  const settings = await chrome.storage.local.get(['bypassCache', 'clickBehavior']);
+  // 3. Render Target Links UI
   await renderLinksUI();
   
   // Bypass Cache Toggle
@@ -2045,6 +2072,7 @@ async function initDarkMode() {
   const STORAGE_KEY = "darkModeConfig";
   const DEFAULT_DM_CONFIG = {
     enabled: false,
+    applyAll: false,
     mode: "smart",
     brightness: 100,
     contrast: 100,
@@ -2071,6 +2099,8 @@ async function initDarkMode() {
 
   const navDot = document.getElementById("nav-darkmode-dot");
   const toggleEnabled = document.getElementById("dm-toggle-enabled");
+  const applyAllRow = document.getElementById("dm-apply-all-row");
+  const toggleApplyAll = document.getElementById("dm-toggle-apply-all");
   const currentHostEl = document.getElementById("dm-current-host");
   const currentPathEl = document.getElementById("dm-current-path");
   const statusPill = document.getElementById("dm-status-pill");
@@ -2114,6 +2144,7 @@ async function initDarkMode() {
   const btnClearAllRules = document.getElementById("dm-btn-clear-all-rules");
   const quickAddInput = document.getElementById("dm-quick-add-input");
   const btnQuickAdd = document.getElementById("dm-btn-quick-add");
+  const quickAddHint = document.getElementById("dm-quick-add-hint");
 
   if (!toggleEnabled) return;
 
@@ -2148,6 +2179,33 @@ async function initDarkMode() {
     const main = getMainDomain(host);
     if (main && siteRules[main]) return { key: main, value: siteRules[main] };
     return null;
+  }
+
+  function clearDomainRules(domain) {
+    const primary = getMainDomain(domain) || String(domain || "").toLowerCase();
+    if (!primary) return;
+    for (const key of Object.keys(config.pageRules || {})) {
+      try {
+        const parsed = new URL(key);
+        if (getMainDomain(parsed.hostname) === primary) {
+          delete config.pageRules[key];
+        }
+      } catch {
+        // Ignore malformed keys
+      }
+    }
+    for (const key of Object.keys(config.siteRules || {})) {
+      if (getMainDomain(key) === primary || key.toLowerCase() === primary) {
+        delete config.siteRules[key];
+      }
+    }
+  }
+
+  function deactivateEntireDomain(domain) {
+    const primary = getMainDomain(domain) || String(domain || "").toLowerCase();
+    if (!primary) return;
+    clearDomainRules(primary);
+    config.siteRules[primary] = "off";
   }
 
   let config = { ...DEFAULT_DM_CONFIG };
@@ -2241,8 +2299,8 @@ async function initDarkMode() {
     if (matchedSite) {
       return { active: matchedSite.value === "on", source: "site", matchedKey: matchedSite.key };
     }
-    let globalActive = false;
-    if (config.followSystem && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    let globalActive = Boolean(config.applyAll);
+    if (!globalActive && config.followSystem && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
       globalActive = true;
     }
     if (!globalActive && config.scheduleEnabled && isWithinSchedule(config.scheduleStart, config.scheduleEnd)) {
@@ -2256,6 +2314,12 @@ async function initDarkMode() {
 
   function renderUI() {
     toggleEnabled.checked = Boolean(config.enabled);
+    if (applyAllRow) {
+      applyAllRow.classList.toggle("hidden", !config.enabled);
+    }
+    if (toggleApplyAll) {
+      toggleApplyAll.checked = Boolean(config.applyAll);
+    }
 
     // Mode buttons (map legacy 'amoled' to 'smart' Pure Black)
     const activeMode = config.mode === "amoled" ? "smart" : (config.mode || "smart");
@@ -2288,6 +2352,22 @@ async function initDarkMode() {
     scheduleTimesWrap.classList.toggle("hidden", !config.scheduleEnabled);
     scheduleStartInput.value = config.scheduleStart || "19:00";
     scheduleEndInput.value = config.scheduleEnd || "07:00";
+
+    // Quick add / exclude input labels
+    const isAutoAll = Boolean(config.enabled && config.applyAll);
+    if (quickAddInput) {
+      quickAddInput.placeholder = isAutoAll
+        ? "Paste any link or domain to exclude its main domain..."
+        : "Paste any link or domain (auto-uses main domain)...";
+    }
+    if (btnQuickAdd && !btnQuickAdd.dataset.feedback) {
+      btnQuickAdd.textContent = isAutoAll ? "Exclude" : "+ Add";
+    }
+    if (quickAddHint) {
+      quickAddHint.textContent = isAutoAll
+        ? "Pasting any page URL excludes its entire main domain (all pages & subdomains)."
+        : "Any pasted URL automatically adds its main domain (all pages & subdomains).";
+    }
 
     // Current site / page status
     const effective = computeEffectiveState();
@@ -2343,24 +2423,28 @@ async function initDarkMode() {
       btnSiteToggle.className = "dm-primary-domain-btn";
       btnPageToggle.className = "dm-scope-btn dm-scope-btn-subtle";
 
-      if (siteRule === "on") {
+      if (effective.active) {
         btnSiteToggle.classList.add("active-on");
-        btnSiteLabel.textContent = `Dark Mode ON for ${matchedSite.key}`;
+        btnSiteLabel.textContent = `Turn Off for ${mainDomain}`;
       } else if (siteRule === "off") {
         btnSiteToggle.classList.add("active-off");
         btnSiteLabel.textContent = `Excluded: ${matchedSite.key} (Click to Enable)`;
       } else {
-        btnSiteLabel.textContent = effective.active ? `Exclude ${mainDomain}` : `+ Add ${mainDomain} to Dark Mode`;
+        btnSiteLabel.textContent = `+ Add ${mainDomain} to Dark Mode`;
       }
 
-      if (pageRule === "on") {
-        btnPageToggle.classList.add("active-on");
-        btnPageLabel.textContent = "This Page: ON";
-      } else if (pageRule === "off") {
-        btnPageToggle.classList.add("active-off");
-        btnPageLabel.textContent = "This Page: OFF";
+      // Removing/deactivating from a page always applies to the entire primary domain,
+      // so hide page-only exclusion when Dark Mode is currently active.
+      if (effective.active) {
+        btnPageToggle.classList.add("hidden");
       } else {
-        btnPageLabel.textContent = effective.active ? "Exclude Only This Page" : "Only This Page";
+        btnPageToggle.classList.remove("hidden");
+        if (pageRule === "off") {
+          btnPageToggle.classList.add("active-off");
+          btnPageLabel.textContent = "This Page: OFF";
+        } else {
+          btnPageLabel.textContent = "Only This Page";
+        }
       }
 
       if (pageRule) {
@@ -2370,7 +2454,13 @@ async function initDarkMode() {
       } else if (siteRule) {
         btnClearRule.classList.remove("hidden");
         ruleFooter.classList.remove("hidden");
-        ruleNote.textContent = `Saved for all pages on ${matchedSite.key} (${siteRule.toUpperCase()})`;
+        ruleNote.textContent = siteRule === "off"
+          ? `Excluded for all pages on ${matchedSite.key}`
+          : `Saved for all pages on ${matchedSite.key} (ON)`;
+      } else if (effective.source === "global" && config.applyAll) {
+        btnClearRule.classList.add("hidden");
+        ruleFooter.classList.remove("hidden");
+        ruleNote.textContent = "Auto-applied to all sites & pages";
       } else {
         btnClearRule.classList.add("hidden");
         ruleFooter.classList.add("hidden");
@@ -2394,7 +2484,10 @@ async function initDarkMode() {
     rulesListEl.innerHTML = "";
 
     if (entries.length === 0) {
-      rulesListEl.innerHTML = `<li class="dm-rules-empty">No saved site or page overrides yet.</li>`;
+      const emptyMsg = config.enabled && config.applyAll
+        ? "All sites are darkened automatically. Excluded domains appear here."
+        : "No saved site or page overrides yet.";
+      rulesListEl.innerHTML = `<li class="dm-rules-empty">${emptyMsg}</li>`;
       return;
     }
 
@@ -2424,9 +2517,29 @@ async function initDarkMode() {
       stateBtn.addEventListener("click", async () => {
         const nextVal = entry.val === "on" ? "off" : "on";
         if (entry.type === "page") {
-          config.pageRules[entry.key] = nextVal;
+          if (nextVal === "off") {
+            // Deactivating from a page applies to the entire primary domain
+            try {
+              const entryDomain = getMainDomain(new URL(entry.key).hostname);
+              if (entryDomain) {
+                deactivateEntireDomain(entryDomain);
+              } else {
+                delete config.pageRules[entry.key];
+              }
+            } catch {
+              delete config.pageRules[entry.key];
+            }
+          } else {
+            config.pageRules[entry.key] = "on";
+          }
         } else {
-          config.siteRules[entry.key] = nextVal;
+          const entryDomain = getMainDomain(entry.key) || entry.key;
+          if (nextVal === "off") {
+            deactivateEntireDomain(entryDomain);
+          } else {
+            clearDomainRules(entryDomain);
+            config.siteRules[entryDomain] = "on";
+          }
         }
         await saveConfig();
         renderUI();
@@ -2435,9 +2548,23 @@ async function initDarkMode() {
       const delBtn = li.querySelector(".btn-icon-danger");
       delBtn.addEventListener("click", async () => {
         if (entry.type === "page") {
-          delete config.pageRules[entry.key];
+          // Removing a page rule applies deactivation across its entire primary domain
+          try {
+            const entryDomain = getMainDomain(new URL(entry.key).hostname);
+            if (entryDomain) {
+              if (config.applyAll) {
+                deactivateEntireDomain(entryDomain);
+              } else {
+                clearDomainRules(entryDomain);
+              }
+            } else {
+              delete config.pageRules[entry.key];
+            }
+          } catch {
+            delete config.pageRules[entry.key];
+          }
         } else {
-          delete config.siteRules[entry.key];
+          clearDomainRules(entry.key);
         }
         await saveConfig();
         renderUI();
@@ -2455,16 +2582,26 @@ async function initDarkMode() {
     renderUI();
   });
 
+  if (toggleApplyAll) {
+    toggleApplyAll.addEventListener("change", async () => {
+      config.applyAll = toggleApplyAll.checked;
+      await saveConfig();
+      renderUI();
+    });
+  }
+
   btnSiteToggle.addEventListener("click", async () => {
     if (!isSupportedPage || !mainDomain) return;
     const effective = computeEffectiveState();
-    // Clear page-specific override if user toggles the main domain
-    if (pageKey && config.pageRules[pageKey]) {
-      delete config.pageRules[pageKey];
+    if (effective.active) {
+      // Deactivating applies to the entire primary domain (all pages & subdomains)
+      deactivateEntireDomain(mainDomain);
+    } else {
+      clearDomainRules(mainDomain);
+      if (!config.applyAll || effective.source === "native-dark") {
+        config.siteRules[mainDomain] = "on";
+      }
     }
-    const matched = findMatchingSiteRule(config.siteRules, hostKey);
-    const targetDomain = matched ? matched.key : mainDomain;
-    config.siteRules[targetDomain] = effective.active ? "off" : "on";
     await saveConfig();
     renderUI();
   });
@@ -2472,7 +2609,12 @@ async function initDarkMode() {
   btnPageToggle.addEventListener("click", async () => {
     if (!isSupportedPage || !pageKey) return;
     const effective = computeEffectiveState();
-    config.pageRules[pageKey] = effective.active ? "off" : "on";
+    if (effective.active) {
+      // Deactivating from a page always applies to the entire primary domain
+      deactivateEntireDomain(mainDomain);
+    } else {
+      config.pageRules[pageKey] = "on";
+    }
     await saveConfig();
     renderUI();
   });
@@ -2481,8 +2623,7 @@ async function initDarkMode() {
     if (pageKey && config.pageRules[pageKey]) {
       delete config.pageRules[pageKey];
     } else {
-      const matched = findMatchingSiteRule(config.siteRules, hostKey);
-      if (matched) delete config.siteRules[matched.key];
+      clearDomainRules(mainDomain || hostKey);
     }
     await saveConfig();
     renderUI();
@@ -2506,19 +2647,27 @@ async function initDarkMode() {
       const domain = getMainDomain(parsed.hostname);
       if (!domain || !domain.includes(".")) return;
 
-      // Always add the main domain so all pages and subdomains are covered automatically
-      config.siteRules[domain] = "on";
+      const isAutoAll = Boolean(config.enabled && config.applyAll);
+      if (isAutoAll) {
+        // Excluding any pasted page URL excludes its entire primary domain
+        deactivateEntireDomain(domain);
+      } else {
+        // Always add the main domain so all pages and subdomains are covered automatically
+        clearDomainRules(domain);
+        config.siteRules[domain] = "on";
+      }
 
       quickAddInput.value = "";
       await saveConfig();
       renderUI();
 
       if (btnQuickAdd) {
-        const origText = btnQuickAdd.textContent;
-        btnQuickAdd.textContent = "✓ Added!";
-        btnQuickAdd.style.color = "#2ed573";
+        btnQuickAdd.dataset.feedback = "1";
+        btnQuickAdd.textContent = isAutoAll ? "Excluded!" : "Added!";
+        btnQuickAdd.style.color = isAutoAll ? "#ff6b6b" : "#2ed573";
         setTimeout(() => {
-          btnQuickAdd.textContent = origText;
+          delete btnQuickAdd.dataset.feedback;
+          btnQuickAdd.textContent = (config.enabled && config.applyAll) ? "Exclude" : "+ Add";
           btnQuickAdd.style.color = "";
         }, 1000);
       }

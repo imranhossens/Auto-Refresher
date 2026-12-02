@@ -1212,15 +1212,35 @@ async function toggleDarkModeForTab(tabId, tabUrl) {
     let currentOn = false;
     if (pageKey in pageRules) {
       currentOn = pageRules[pageKey] === 'on';
-      delete pageRules[pageKey];
     } else if (domain in siteRules) {
       currentOn = siteRules[domain] === 'on';
     } else if (parsed.hostname.toLowerCase() in siteRules) {
       currentOn = siteRules[parsed.hostname.toLowerCase()] === 'on';
+    } else {
+      currentOn = Boolean(darkModeConfig.applyAll);
+    }
+
+    // Clear all page rules and subdomain rules belonging to this primary domain
+    for (const key of Object.keys(pageRules)) {
+      try {
+        const p = new URL(key);
+        if (extractMainDomain(p.hostname) === domain) {
+          delete pageRules[key];
+        }
+      } catch {}
+    }
+    for (const key of Object.keys(siteRules)) {
+      if (extractMainDomain(key) === domain || key.toLowerCase() === domain) {
+        delete siteRules[key];
+      }
     }
 
     const nextActive = !currentOn;
-    siteRules[domain] = nextActive ? 'on' : 'off';
+    if (!nextActive) {
+      siteRules[domain] = 'off';
+    } else if (!darkModeConfig.applyAll) {
+      siteRules[domain] = 'on';
+    }
 
     const nextConfig = {
       ...darkModeConfig,
@@ -2032,6 +2052,31 @@ async function syncDarkModePreloadScript() {
     }
 
     if (!isEnabled) return;
+
+    const applyAll = Boolean(darkModeConfig && darkModeConfig.applyAll);
+
+    if (applyAll) {
+      const excludeSet = new Set();
+      for (const [host, rule] of Object.entries(siteRules)) {
+        if (rule === 'off' && host && !host.includes('/') && !host.includes('*')) {
+          excludeSet.add(`*://${host}/*`);
+          excludeSet.add(`*://*.${host}/*`);
+        }
+      }
+      const scriptDef = {
+        id: DARKMODE_PRELOAD_ID,
+        matches: ['http://*/*', 'https://*/*'],
+        css: ['darkmode-preload.css'],
+        runAt: 'document_start',
+        allFrames: true,
+        persistAcrossSessions: true
+      };
+      if (excludeSet.size > 0) {
+        scriptDef.excludeMatches = Array.from(excludeSet);
+      }
+      await chrome.scripting.registerContentScripts([scriptDef]);
+      return;
+    }
 
     const matchSet = new Set();
     for (const [host, rule] of Object.entries(siteRules)) {

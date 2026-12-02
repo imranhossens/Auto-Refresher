@@ -18,6 +18,7 @@
 
     <!-- Tab Navigation -->
     <div class="tabs-nav" role="tablist">
+      <span class="tab-nav-indicator" aria-hidden="true"></span>
       <button type="button" class="tab-nav-btn active" data-tab="tab-tab-reload">Tab Reload</button>
       <button type="button" class="tab-nav-btn" data-tab="tab-auto-refresh">
         Auto Refresh <span id="nav-badge-count" class="nav-badge hidden">0</span>
@@ -121,7 +122,7 @@
             <line x1="12" y1="9" x2="12" y2="13"></line>
             <line x1="12" y1="17" x2="12.01" y2="17"></line>
           </svg>
-          Human verification required — auto-refresh paused
+          Human verification required - auto-refresh paused
         </span>
         <button type="button" id="stop-alarm-sound" class="link-btn">Stop sound</button>
       </div>
@@ -312,7 +313,11 @@
             </select>
           </div>
           <p id="behavior-hint" class="hint hidden">
-            💡 If direct reload is active, right-click the icon and choose "Configure Action Settings..." to reopen this control panel.
+            <svg class="svg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -2px; margin-right: 4px;">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="16" x2="12" y2="12"></line>
+              <line x1="12" y1="8" x2="12.01" y2="8"></line>
+            </svg>If direct reload is active, right-click the icon and choose "Configure Action Settings..." to reopen this control panel.
           </p>
         </div>
 
@@ -424,10 +429,29 @@
               </svg>
               Dark Mode
             </span>
-            <span class="dm-master-sub">Turn on to darken your saved domains &amp; use shortcut</span>
+            <span class="dm-master-sub">Turn on to enable Dark Mode across sites &amp; shortcut</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="dm-toggle-enabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <!-- Apply to All Sites & Pages Toggle (shown when Dark Mode is enabled) -->
+        <div id="dm-apply-all-row" class="dm-sub-toggle-row hidden">
+          <div class="dm-master-info">
+            <label for="dm-toggle-apply-all" class="dm-sub-toggle-title">
+              <svg class="svg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"></circle>
+                <line x1="2" y1="12" x2="22" y2="12"></line>
+                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+              </svg>
+              Apply to All Sites &amp; Pages
+            </label>
+            <span class="dm-master-sub">Auto-darken every site; exclude any domain anytime</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="dm-toggle-apply-all" />
             <span class="switch-track"></span>
           </label>
         </div>
@@ -526,7 +550,7 @@
           <input type="text" id="dm-quick-add-input" placeholder="Paste any link or domain (auto-uses main domain)..." />
           <button type="button" id="dm-btn-quick-add" class="secondary-btn-sm">+ Add</button>
         </div>
-        <div class="dm-quick-add-hint">Any pasted URL automatically adds its main domain (all pages &amp; subdomains).</div>
+        <div id="dm-quick-add-hint" class="dm-quick-add-hint">Any pasted URL automatically adds its main domain (all pages &amp; subdomains).</div>
 
         <ul id="dm-rules-list" class="dm-rules-list"></ul>
       </div>
