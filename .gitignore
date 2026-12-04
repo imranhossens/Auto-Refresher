@@ -1,3 +1,15 @@
 .tmp.drivedownload/
 .tmp.driveupload/
 .DS_Store
+
+# Secrets & Credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.keystore
+*.jks
+.vercel
