@@ -67,14 +67,33 @@ const PREFS_KEY = "formPrefs";
       await chrome.storage.local.set({ syncEnabled: isChecked });
     });
 
-    // Token Change
+    // Token Change (debounced to avoid spamming storage on every keystroke)
     if (inputSyncToken) {
-      inputSyncToken.addEventListener('input', async () => {
+      let syncTokenTimer = null;
+      const persistSyncToken = async () => {
         // Drop the old status too, otherwise a stale error from the previous
         // token keeps showing until the next read/write happens.
         await chrome.storage.local.remove('syncStatus');
         await chrome.storage.local.set({ syncToken: inputSyncToken.value.trim() });
+      };
+      inputSyncToken.addEventListener('input', () => {
+        clearTimeout(syncTokenTimer);
+        syncTokenTimer = setTimeout(persistSyncToken, 300);
       });
+      inputSyncToken.addEventListener('change', () => {
+        clearTimeout(syncTokenTimer);
+        persistSyncToken();
+      });
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     // Generate Token
@@ -88,7 +107,7 @@ const PREFS_KEY = "formPrefs";
         btnGenerateSyncToken.disabled = true;
         await chrome.storage.local.remove('syncStatus');
         try {
-          const response = await fetch('https://kvdb.io/', {
+          const response = await fetchWithTimeout('https://kvdb.io/', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: 'email=sync@autorefresh.extension'
@@ -96,9 +115,9 @@ const PREFS_KEY = "formPrefs";
           const token = response.ok ? (await response.text()).trim() : '';
           if (!token) throw new Error(`bucket creation failed (HTTP ${response.status})`);
 
-          // A bucket that can't be written to is worse than no token at all —
+          // A bucket that can't be written to is worse than no token at all:
           // prove it works before saving it, instead of failing silently later.
-          const probe = await fetch(`https://kvdb.io/${encodeURIComponent(token)}/__sync_probe`, {
+          const probe = await fetchWithTimeout(`https://kvdb.io/${encodeURIComponent(token)}/__sync_probe`, {
             method: 'POST',
             body: 'probe',
           });
@@ -110,11 +129,12 @@ const PREFS_KEY = "formPrefs";
           // Keep the token empty so the working built-in browser sync is used.
           inputSyncToken.value = '';
           await chrome.storage.local.set({ syncToken: '' });
+          const errMsg = err.name === 'AbortError' ? 'request timed out' : err.message;
           await chrome.storage.local.set({
             syncStatus: {
               ok: false,
               at: Date.now(),
-              error: `Token service unavailable — ${err.message}. Staying on built-in browser sync, which needs no token.`,
+              error: `Token service unavailable - ${errMsg}. Staying on built-in browser sync, which needs no token.`,
             },
           });
         } finally {
@@ -241,19 +261,19 @@ const PREFS_KEY = "formPrefs";
         syncStatusEl.textContent = `Sync error: ${syncStatus.error || 'unknown'}`;
         return;
       }
-      // A token that keeps failing is worse than no token — say so plainly.
+      // A token that keeps failing is worse than no token: say so plainly.
       const warning = syncStatus.networkError
-        ? ` Sync token backend failed (${syncStatus.networkError}) — using built-in browser sync instead. Clear the token to silence this.`
+        ? ` Sync token backend failed (${syncStatus.networkError}) - using built-in browser sync instead. Clear the token to silence this.`
         : '';
 
       if (syncStatus.remoteActive) {
         syncStatusEl.classList.add('sync-status-active');
-        syncStatusEl.textContent = `Paused — ${syncStatus.domain} in use on another device (${describeAgo(Date.now() - syncStatus.lastActive)}).${warning}`;
+        syncStatusEl.textContent = `Paused - ${syncStatus.domain} in use on another device (${describeAgo(Date.now() - syncStatus.lastActive)}).${warning}`;
         return;
       }
       if (warning) syncStatusEl.classList.add('sync-status-error');
       if (syncStatus.wrote) {
-        syncStatusEl.textContent = `Sync OK — activity on ${syncStatus.domain} sent ${describeAgo(Date.now() - syncStatus.at)}.${warning}`;
+        syncStatusEl.textContent = `Sync OK - activity on ${syncStatus.domain} sent ${describeAgo(Date.now() - syncStatus.at)}.${warning}`;
         return;
       }
       const detail =
@@ -262,7 +282,7 @@ const PREFS_KEY = "formPrefs";
           : syncStatus.reason === 'no-activity'
           ? 'no activity recorded yet'
           : 'no recent activity elsewhere';
-      syncStatusEl.textContent = `Sync OK — refreshing normally (${detail}).${warning}`;
+      syncStatusEl.textContent = `Sync OK - refreshing normally (${detail}).${warning}`;
     }
 
     chrome.storage.onChanged.addListener((changes, area) => {
@@ -475,10 +495,12 @@ stopAlarmSoundBtn.addEventListener("click", async () => {
 });
 
 async function renderJobs() {
-  const jobs = await getJobs();
-  const alarms = await chrome.alarms.getAll();
+  const [jobs, alarms, { jobErrors = {} }] = await Promise.all([
+    getJobs(),
+    chrome.alarms.getAll(),
+    chrome.storage.local.get("jobErrors"),
+  ]);
   const alarmByName = Object.fromEntries(alarms.map((a) => [a.name, a]));
-  const { jobErrors = {} } = await chrome.storage.local.get("jobErrors");
 
   const enabledIds = new Set(jobs.filter((j) => j.enabled).map((j) => j.id));
   const isRinging = Object.entries(jobErrors).some(
@@ -511,7 +533,7 @@ async function renderJobs() {
   if (jobs.length === 0) {
     const empty = document.createElement("li");
     empty.className = "empty";
-    empty.textContent = "No jobs yet — add one above.";
+    empty.textContent = "No jobs yet - add one above.";
     jobList.append(empty);
     return;
   }
@@ -550,6 +572,7 @@ async function renderJobs() {
     switchInput.addEventListener("change", async () => {
       const all = await getJobs();
       const target = all.find((j) => j.id === job.id);
+      if (!target) return;
       target.enabled = switchInput.checked;
       target.updatedAt = Date.now();
       await saveJobs(all);
@@ -588,16 +611,17 @@ async function renderJobs() {
       const label = job.urls[0] + (job.urls.length > 1 ? ` (+${job.urls.length - 1} more)` : "");
       if (!confirm(`Delete this job?\n${label}`)) return;
       li.classList.add("removing");
-      li.addEventListener(
-        "transitionend",
-        async () => {
-          const all = await getJobs();
-          await saveJobs(all.filter((j) => j.id !== job.id));
-          if (editingId === job.id) stopEdit();
-          renderJobs();
-        },
-        { once: true }
-      );
+      let finished = false;
+      const finishDelete = async () => {
+        if (finished) return;
+        finished = true;
+        const all = await getJobs();
+        await saveJobs(all.filter((j) => j.id !== job.id));
+        if (editingId === job.id) stopEdit();
+        renderJobs();
+      };
+      li.addEventListener("transitionend", finishDelete, { once: true });
+      setTimeout(finishDelete, 350);
     });
 
     actions.append(editBtn, deleteBtn);
@@ -624,7 +648,7 @@ function updateMeta() {
     const enabled = el.dataset.enabled === "true";
     const next = Number(el.dataset.next);
     if (el.dataset.error) {
-      el.textContent = `${prefix} · ⚠ Paused — ${el.dataset.error}`;
+      el.textContent = `${prefix} · Paused - ${el.dataset.error}`;
       return;
     }
     if (!enabled || !next) {
@@ -1012,7 +1036,7 @@ clockFace.addEventListener("pointerup", () => {
 });
 
 document.addEventListener("click", (e) => {
-  if (!clockPopover.classList.contains("hidden") && !clockPopover.contains(e.target) && e.target !== clockToggle && e.target !== specificTimeInput) {
+  if (!clockPopover.classList.contains("hidden") && !clockPopover.contains(e.target) && e.target !== specificTimeInput) {
     closeClock();
   }
 });
@@ -1186,9 +1210,7 @@ async function initTabReload() {
     switch (actionType) {
       case 'all': {
         const tabs = await chrome.tabs.query({ currentWindow: true });
-        for (const tab of tabs) {
-          await reloadTab(tab.id, bypassCache);
-        }
+        await Promise.allSettled(tabs.map((tab) => reloadTab(tab.id, bypassCache)));
         break;
       }
       
@@ -1206,9 +1228,7 @@ async function initTabReload() {
         }
         
         // Reload selected tabs
-        for (const tab of selectedTabs) {
-          await reloadTab(tab.id, bypassCache);
-        }
+        await Promise.allSettled(selectedTabs.map((tab) => reloadTab(tab.id, bypassCache)));
         break;
       }
       
@@ -1218,15 +1238,14 @@ async function initTabReload() {
             const activeDomain = new URL(activeTab.url).hostname;
             if (activeDomain) {
               const tabs = await chrome.tabs.query({ currentWindow: true });
-              for (const tab of tabs) {
+              const domainTabs = tabs.filter((tab) => {
                 try {
-                  if (tab.url && new URL(tab.url).hostname === activeDomain) {
-                    await reloadTab(tab.id, bypassCache);
-                  }
-                } catch (e) {
-                  // Ignore internal/empty urls
+                  return Boolean(tab.url && new URL(tab.url).hostname === activeDomain);
+                } catch {
+                  return false;
                 }
-              }
+              });
+              await Promise.allSettled(domainTabs.map((tab) => reloadTab(tab.id, bypassCache)));
             }
           } catch (e) {
             console.error("Failed to parse active domain", e);
@@ -1239,11 +1258,8 @@ async function initTabReload() {
         if (activeTab) {
           const tabs = await chrome.tabs.query({ currentWindow: true });
           const activeIndex = activeTab.index;
-          for (const tab of tabs) {
-            if (tab.index < activeIndex) {
-              await reloadTab(tab.id, bypassCache);
-            }
-          }
+          const leftTabs = tabs.filter((tab) => tab.index < activeIndex);
+          await Promise.allSettled(leftTabs.map((tab) => reloadTab(tab.id, bypassCache)));
         }
         break;
       }
@@ -1252,11 +1268,8 @@ async function initTabReload() {
         if (activeTab) {
           const tabs = await chrome.tabs.query({ currentWindow: true });
           const activeIndex = activeTab.index;
-          for (const tab of tabs) {
-            if (tab.index > activeIndex) {
-              await reloadTab(tab.id, bypassCache);
-            }
-          }
+          const rightTabs = tabs.filter((tab) => tab.index > activeIndex);
+          await Promise.allSettled(rightTabs.map((tab) => reloadTab(tab.id, bypassCache)));
         }
         break;
       }
@@ -1264,11 +1277,8 @@ async function initTabReload() {
       case 'others': {
         if (activeTab) {
           const tabs = await chrome.tabs.query({ currentWindow: true });
-          for (const tab of tabs) {
-            if (tab.id !== activeTab.id) {
-              await reloadTab(tab.id, bypassCache);
-            }
-          }
+          const otherTabs = tabs.filter((tab) => tab.id !== activeTab.id);
+          await Promise.allSettled(otherTabs.map((tab) => reloadTab(tab.id, bypassCache)));
         }
         break;
       }
@@ -1294,11 +1304,9 @@ async function initTabReload() {
         });
 
         if (targetTabs.length > 0) {
-          for (const tab of targetTabs) {
-            await reloadTab(tab.id, bypassCache);
-          }
+          await Promise.allSettled(targetTabs.map((tab) => reloadTab(tab.id, bypassCache)));
         } else {
-          if (specificLinkStatus) specificLinkStatus.textContent = '⚠️ No target links open';
+          if (specificLinkStatus) specificLinkStatus.textContent = 'No target links open';
           return;
         }
         break;
@@ -1455,7 +1463,7 @@ async function initTabReload() {
     }
     
     // Notify background.js to update the chrome.action popup setting
-    chrome.runtime.sendMessage({ type: 'settingsChanged' });
+    chrome.runtime.sendMessage({ type: 'settingsChanged' }).catch(() => {});
   });
 
   // --- View Dashboard Click Listener ---
@@ -1727,7 +1735,7 @@ async function initGroups() {
     if (groups.length === 0) {
       groupsContainer.innerHTML = `
         <div class="empty-groups-notice">
-          📁 No groups created yet. Create a group above to organize your target links!
+          No groups created yet. Create a group above to organize your target links!
         </div>
       `;
       return;
@@ -1930,10 +1938,11 @@ async function initGroups() {
           }
 
           const renderNormalView = () => {
+            const safeHref = /^https?:\/\//i.test(link.url) ? link.url : "#";
             item.innerHTML = `
               <div class="group-link-info">
-                <img class="group-link-favicon" src="${faviconUrl}" onerror="this.src='icons/icon16.png'" />
-                <a href="${escapeHtml(link.url)}" target="_blank" class="group-link-anchor" title="${escapeHtml(link.url)}">${escapeHtml(link.title || link.url)}</a>
+                <img class="group-link-favicon" src="${escapeHtml(faviconUrl)}" />
+                <a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="group-link-anchor" title="${escapeHtml(link.url)}">${escapeHtml(link.title || link.url)}</a>
               </div>
               <div class="group-link-actions" style="display: flex; gap: 4px; align-items: center; flex-shrink: 0;">
                 <button type="button" class="icon-action-btn btn-edit-group-link" title="Edit link" style="width: 22px; height: 22px; padding: 0;">
@@ -1950,6 +1959,13 @@ async function initGroups() {
                 </button>
               </div>
             `;
+
+            const faviconImg = item.querySelector(".group-link-favicon");
+            if (faviconImg) {
+              faviconImg.addEventListener("error", () => {
+                faviconImg.src = "icons/icon16.png";
+              }, { once: true });
+            }
 
             item.querySelector(".btn-edit-group-link").addEventListener("click", (e) => {
               e.stopPropagation();
@@ -2781,11 +2797,21 @@ async function initDarkMode() {
     renderUI();
   });
 
+  let sliderSaveTimer = null;
   const bindSlider = (el, key, labelEl) => {
-    el.addEventListener("input", async () => {
+    el.addEventListener("input", () => {
       config[key] = Number(el.value);
       labelEl.textContent = `${config[key]}%`;
-      await saveConfig();
+      clearTimeout(sliderSaveTimer);
+      sliderSaveTimer = setTimeout(() => {
+        saveConfig();
+      }, 80);
+    });
+    el.addEventListener("change", () => {
+      config[key] = Number(el.value);
+      labelEl.textContent = `${config[key]}%`;
+      clearTimeout(sliderSaveTimer);
+      saveConfig();
     });
   };
   bindSlider(sliderBrightness, "brightness", valBrightness);
@@ -2828,8 +2854,7 @@ async function initDarkMode() {
     renderUI();
   });
 
-  await loadConfig();
-  await detectCurrentTab();
+  await Promise.all([loadConfig(), detectCurrentTab()]);
   renderUI();
 }
 

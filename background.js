@@ -1,4 +1,44 @@
-const scheduledVersions = new Map();
+const SCHEDULED_VERSIONS_SESSION_KEY = "scheduledVersions";
+let scheduledVersionsCache = null;
+
+async function getScheduledVersions() {
+  if (scheduledVersionsCache) return scheduledVersionsCache;
+  try {
+    if (chrome.storage.session) {
+      const res = await chrome.storage.session.get(SCHEDULED_VERSIONS_SESSION_KEY);
+      if (res && res[SCHEDULED_VERSIONS_SESSION_KEY] && typeof res[SCHEDULED_VERSIONS_SESSION_KEY] === "object") {
+        scheduledVersionsCache = new Map(Object.entries(res[SCHEDULED_VERSIONS_SESSION_KEY]));
+        return scheduledVersionsCache;
+      }
+    }
+  } catch {
+    // Fallback to in-memory map if session storage is unavailable.
+  }
+  scheduledVersionsCache = new Map();
+  return scheduledVersionsCache;
+}
+
+async function saveScheduledVersions(map) {
+  try {
+    if (chrome.storage.session) {
+      await chrome.storage.session.set({
+        [SCHEDULED_VERSIONS_SESSION_KEY]: Object.fromEntries(map),
+      });
+    }
+  } catch {
+    // Ignore session storage errors.
+  }
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Only accept messages from our own extension pages/service worker.
 const OWN_EXTENSION_ID = chrome.runtime.id;
@@ -20,7 +60,7 @@ function isSafeUrl(u) {
 }
 
 // A stable per-browser-profile id, so a device can tell its own recorded
-// activity apart from another device's — the whole feature is "pause because
+// activity apart from another device's - the whole feature is "pause because
 // someone is using this site elsewhere", which is meaningless without it.
 async function getDeviceId() {
   const { syncDeviceId } = await chrome.storage.local.get('syncDeviceId');
@@ -95,19 +135,24 @@ async function isCrossDeviceActive(url) {
 
     if (syncToken) {
       // Network-based sync (works across different browsers, e.g. Comet <-> Chrome)
-      try {
-        const res = await fetch(buildSyncUrl(syncToken, matchedDomain));
-        if (res.ok) {
-          activity = parseActivityValue(await res.text());
-          transport = 'network';
-        } else if (res.status === 404) {
-          activity = null; // Nothing recorded for this domain yet.
-          transport = 'network';
-        } else {
-          networkError = `HTTP ${res.status}`;
+      const syncUrl = buildSyncUrl(syncToken, matchedDomain);
+      if (syncUrl) {
+        try {
+          const res = await fetchWithTimeout(syncUrl, {}, 4500);
+          if (res.ok) {
+            activity = parseActivityValue(await res.text());
+            transport = 'network';
+          } else if (res.status === 404) {
+            activity = null; // Nothing recorded for this domain yet.
+            transport = 'network';
+          } else {
+            networkError = `HTTP ${res.status}`;
+          }
+        } catch (err) {
+          networkError = err.name === 'AbortError' ? 'timeout' : err.message;
         }
-      } catch (err) {
-        networkError = err.message;
+      } else {
+        networkError = 'invalid sync URL';
       }
     }
 
@@ -210,14 +255,14 @@ function waitForTabComplete(tabId, timeoutMs = 12000) {
 // it's actually stuck behind a verification wall.
 //
 // Three kinds of signal, combined:
-// 1. Text phrases — the wording most vendors' interstitials use. Broad on
+// 1. Text phrases: the wording most vendors' interstitials use. Broad on
 //    purpose since "many different kinds" of check use slightly different
 //    copy; these pages fully replace the real content, so the phrase
 //    disappears once you're through.
-// 2. Full-page challenge containers — vendor-specific markup that (for these
+// 2. Full-page challenge containers: vendor-specific markup that (for these
 //    vendors) means the entire page IS the challenge, same disappearing
 //    behavior as #1.
-// 3. Embedded widgets (reCAPTCHA/hCaptcha/Turnstile checkboxes) — these sit
+// 3. Embedded widgets (reCAPTCHA/hCaptcha/Turnstile checkboxes): these sit
 //    inside an otherwise-normal page and their div stays in the DOM even
 //    after solving, so presence alone would never clear. Check the hidden
 //    response token instead: empty = unsolved, filled = solved.
@@ -273,11 +318,11 @@ function isHumanCheckActive() {
 }
 
 // Same detection logic, injected into the challenged tab itself so we find
-// out the instant the check is solved — polling from the service worker on
+// out the instant the check is solved - polling from the service worker on
 // an alarm can be throttled to 30s+ by Chrome, which isn't "automatic"
 // enough. This runs in the tab's own JS engine, unaffected by that. Must be
 // fully self-contained (no closures over background.js scope, including
-// isHumanCheckActive above) since chrome.scripting serializes it — keep the
+// isHumanCheckActive above) since chrome.scripting serializes it - keep the
 // detection logic here in sync with isHumanCheckActive if either changes.
 function watchHumanCheckInPage(jobId) {
   if (window.__autoRefreshHumanWatch) return;
@@ -355,7 +400,7 @@ async function injectHumanCheckWatcher(job) {
             args: [job.id],
           });
         } catch (e) {
-          // Not scriptable — the 15s alarm poll is the fallback.
+          // Not scriptable; the 15s alarm poll is the fallback.
         }
       }
     } catch (e) {
@@ -488,14 +533,35 @@ async function clearJobError(jobId) {
 // mutes it from the popup.
 
 const OFFSCREEN_URL = "offscreen.html";
+let offscreenCreating = null;
+
+async function hasOffscreenDocument() {
+  if (typeof chrome.runtime.getContexts === "function") {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
+      documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)],
+    });
+    return contexts.length > 0;
+  }
+  return chrome.offscreen.hasDocument();
+}
 
 async function ensureOffscreenDocument() {
-  if (await chrome.offscreen.hasDocument()) return;
-  await chrome.offscreen.createDocument({
+  if (await hasOffscreenDocument()) return;
+  if (offscreenCreating) {
+    await offscreenCreating;
+    return;
+  }
+  offscreenCreating = chrome.offscreen.createDocument({
     url: OFFSCREEN_URL,
     reasons: ["AUDIO_PLAYBACK"],
     justification: "Play a repeating alert sound while a job is blocked by a human/robot verification check.",
+  }).catch(async (err) => {
+    if (!(await hasOffscreenDocument())) throw err;
+  }).finally(() => {
+    offscreenCreating = null;
   });
+  await offscreenCreating;
 }
 
 async function syncAlertSound() {
@@ -509,7 +575,7 @@ async function syncAlertSound() {
   if (shouldRing) {
     await ensureOffscreenDocument();
     chrome.runtime.sendMessage({ type: "start-alarm-sound" }).catch(() => {});
-  } else if (await chrome.offscreen.hasDocument()) {
+  } else if (await hasOffscreenDocument()) {
     chrome.runtime.sendMessage({ type: "stop-alarm-sound" }).catch(() => {});
   }
 }
@@ -547,37 +613,48 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const { syncToken, syncDomains = [] } = await chrome.storage.local.get(['syncToken', 'syncDomains']);
-        // Never write a domain the user hasn't configured — msg.domain comes
+        // Never write a domain the user hasn't configured - msg.domain comes
         // from a content script and ends up in the request path.
         const domain = matchSyncDomain(String(msg.domain || '').toLowerCase(), syncDomains);
-        if (!domain) return;
+        if (!domain) {
+          sendResponse({ ok: false });
+          return;
+        }
 
         const value = `${await getDeviceId()}|${Date.now()}`;
         let networkError = null;
 
         if (syncToken) {
-          try {
-            const res = await fetch(buildSyncUrl(syncToken, domain), {
-              method: 'POST',
-              body: value,
-            });
-            if (res.ok) {
-              await setSyncStatus({ ok: true, domain, wrote: true, transport: 'network' });
-              return;
+          const syncUrl = buildSyncUrl(syncToken, domain);
+          if (syncUrl) {
+            try {
+              const res = await fetchWithTimeout(syncUrl, {
+                method: 'POST',
+                body: value,
+              }, 4500);
+              if (res.ok) {
+                await setSyncStatus({ ok: true, domain, wrote: true, transport: 'network' });
+                sendResponse({ ok: true });
+                return;
+              }
+              networkError = `HTTP ${res.status}`;
+            } catch (err) {
+              networkError = err.name === 'AbortError' ? 'timeout' : err.message;
             }
-            networkError = `HTTP ${res.status}`;
-          } catch (err) {
-            networkError = err.message;
+          } else {
+            networkError = 'invalid sync URL';
           }
         }
 
-        // No token, or the token backend rejected us — use built-in browser
+        // No token, or the token backend rejected us - use built-in browser
         // sync so activity still reaches this account's other devices.
         const storageKey = `cross_device_active_${domain}`;
         await chrome.storage.sync.set({ [storageKey]: value });
         await setSyncStatus({ ok: true, domain, wrote: true, transport: 'browser-sync', networkError });
+        sendResponse({ ok: true });
       } catch (err) {
         await setSyncStatus({ ok: false, error: `Write failed: ${err.message}` });
+        sendResponse({ ok: false });
       }
     })();
     return true;
@@ -699,36 +776,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 async function scheduleJob(job) {
-  chrome.alarms.clear(job.id);
+  await chrome.alarms.clear(job.id);
   if (!job.enabled) return;
   const delayMs = computeDelayMs(job);
   chrome.alarms.create(job.id, { when: Date.now() + delayMs });
-  scheduledVersions.set(job.id, job.updatedAt);
+  const versions = await getScheduledVersions();
+  versions.set(job.id, job.updatedAt);
+  await saveScheduledVersions(versions);
 }
 
 async function syncAlarms() {
   const jobs = await getJobs();
   const jobIds = new Set(jobs.map((j) => j.id));
+  const versions = await getScheduledVersions();
+  let versionsDirty = false;
 
   const existingAlarms = await chrome.alarms.getAll();
   for (const alarm of existingAlarms) {
-    if (!jobIds.has(alarm.name)) {
-      chrome.alarms.clear(alarm.name);
-      scheduledVersions.delete(alarm.name);
+    if (alarm.name !== "badge-tick" && !jobIds.has(alarm.name)) {
+      await chrome.alarms.clear(alarm.name);
+      if (versions.delete(alarm.name)) versionsDirty = true;
     }
   }
 
   for (const job of jobs) {
     if (!job.enabled) {
-      chrome.alarms.clear(job.id);
-      scheduledVersions.delete(job.id);
+      await chrome.alarms.clear(job.id);
+      if (versions.delete(job.id)) versionsDirty = true;
       continue;
     }
     const alarm = await chrome.alarms.get(job.id);
-    if (!alarm || scheduledVersions.get(job.id) !== job.updatedAt) {
+    if (!alarm || versions.get(job.id) !== job.updatedAt) {
       await clearJobError(job.id);
       await scheduleJob(job);
     }
+  }
+
+  if (versionsDirty) {
+    await saveScheduledVersions(versions);
   }
 
   const errors = await getJobErrors();
@@ -783,12 +868,12 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 
   const errors = await getJobErrors();
   if (errors[job.id]) {
-    // Paused on an error: just peek at the page, don't reload it — the
+    // Paused on an error: just peek at the page, don't reload it - the
     // user may be mid-way through solving a captcha.
     const { ok, reason } = await checkPageState(job);
     if (ok) {
       await clearJobError(job.id);
-      // Human confirmed / page recovered — resume the normal countdown
+      // Human confirmed / page recovered - resume the normal countdown
       // from now, using the job's configured interval.
       await scheduleJob(job);
     } else {
@@ -843,52 +928,73 @@ const ERROR_REASON_LABEL = {
   error: "reload failed",
 };
 
+let badgeTickTimer = null;
+let badgeUpdating = false;
+
+function setBadgeTickerRunning(shouldRun) {
+  if (shouldRun && !badgeTickTimer) {
+    badgeTickTimer = setInterval(updateBadge, 1000);
+  } else if (!shouldRun && badgeTickTimer) {
+    clearInterval(badgeTickTimer);
+    badgeTickTimer = null;
+  }
+}
+
 async function updateBadge() {
-  const jobs = await getJobs();
-  const enabledIds = new Set(jobs.filter((j) => j.enabled).map((j) => j.id));
-  if (enabledIds.size === 0) {
-    chrome.action.setBadgeText({ text: "" });
-    chrome.action.setTitle({ title: "Auto Refresh Tab" });
-    return;
-  }
+  if (badgeUpdating) return;
+  badgeUpdating = true;
+  try {
+    const jobs = await getJobs();
+    const enabledIds = new Set(jobs.filter((j) => j.enabled).map((j) => j.id));
+    if (enabledIds.size === 0) {
+      setBadgeTickerRunning(false);
+      chrome.action.setBadgeText({ text: "" });
+      chrome.action.setTitle({ title: "Auto Refresh Tab" });
+      return;
+    }
 
-  // Freeze the countdown on a warning if any enabled job can't refresh —
-  // ticking numbers would falsely suggest everything is working.
-  const errors = await getJobErrors();
-  const erroredJob = jobs.find((j) => enabledIds.has(j.id) && errors[j.id]);
-  if (erroredJob) {
-    const reason = errors[erroredJob.id].reason;
-    const label = ERROR_REASON_LABEL[reason] || "refresh isn't working";
-    chrome.action.setBadgeText({ text: "!" });
-    chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
+    // Freeze the countdown on a warning if any enabled job can't refresh -
+    // ticking numbers would falsely suggest everything is working.
+    const errors = await getJobErrors();
+    const erroredJob = jobs.find((j) => enabledIds.has(j.id) && errors[j.id]);
+    if (erroredJob) {
+      setBadgeTickerRunning(false);
+      const reason = errors[erroredJob.id].reason;
+      const label = ERROR_REASON_LABEL[reason] || "refresh isn't working";
+      chrome.action.setBadgeText({ text: "!" });
+      chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
+      chrome.action.setTitle({
+        title: `Auto Refresh paused - ${label}\n${erroredJob.urls?.[0] || ""}`,
+      });
+      return;
+    }
+
+    const alarms = await chrome.alarms.getAll();
+    const relevant = alarms.filter((a) => enabledIds.has(a.name));
+    if (relevant.length === 0) {
+      setBadgeTickerRunning(false);
+      chrome.action.setBadgeText({ text: "" });
+      chrome.action.setTitle({ title: "Auto Refresh Tab" });
+      return;
+    }
+
+    setBadgeTickerRunning(true);
+    const soonest = relevant.reduce((a, b) => (a.scheduledTime < b.scheduledTime ? a : b));
+    const remaining = soonest.scheduledTime - Date.now();
+    const job = jobs.find((j) => j.id === soonest.name);
+    const urlLabel = job && job.urls && job.urls[0] ? job.urls[0] : "";
+
+    chrome.action.setBadgeText({ text: formatBadge(remaining) });
+    chrome.action.setBadgeBackgroundColor({ color: "#6366f1" });
     chrome.action.setTitle({
-      title: `Auto Refresh paused — ${label}\n${erroredJob.urls?.[0] || ""}`,
+      title: `Next refresh in ${formatTitle(remaining)}${urlLabel ? `\n${urlLabel}` : ""}`,
     });
-    return;
+  } finally {
+    badgeUpdating = false;
   }
-
-  const alarms = await chrome.alarms.getAll();
-  const relevant = alarms.filter((a) => enabledIds.has(a.name));
-  if (relevant.length === 0) {
-    chrome.action.setBadgeText({ text: "" });
-    chrome.action.setTitle({ title: "Auto Refresh Tab" });
-    return;
-  }
-
-  const soonest = relevant.reduce((a, b) => (a.scheduledTime < b.scheduledTime ? a : b));
-  const remaining = soonest.scheduledTime - Date.now();
-  const job = jobs.find((j) => j.id === soonest.name);
-  const urlLabel = job && job.urls && job.urls[0] ? job.urls[0] : "";
-
-  chrome.action.setBadgeText({ text: formatBadge(remaining) });
-  chrome.action.setBadgeBackgroundColor({ color: "#6366f1" });
-  chrome.action.setTitle({
-    title: `Next refresh in ${formatTitle(remaining)}${urlLabel ? `\n${urlLabel}` : ""}`,
-  });
 }
 
 chrome.alarms.create("badge-tick", { periodInMinutes: 1 });
-setInterval(updateBadge, 1000);
 updateBadge();
 
 // --- Tab Reload features ---
@@ -909,9 +1015,7 @@ async function performReload(actionType, bypassCache = false) {
   switch (actionType) {
     case 'all': {
       const tabs = await chrome.tabs.query({ currentWindow: true });
-      for (const tab of tabs) {
-        await reloadTab(tab.id, bypassCache);
-      }
+      await Promise.allSettled(tabs.map((tab) => reloadTab(tab.id, bypassCache)));
       break;
     }
     
@@ -936,9 +1040,7 @@ async function performReload(actionType, bypassCache = false) {
       }
       
       // Reload the moved/selected tabs
-      for (const tab of selectedTabs) {
-        await reloadTab(tab.id, bypassCache);
-      }
+      await Promise.allSettled(selectedTabs.map((tab) => reloadTab(tab.id, bypassCache)));
       break;
     }
     
@@ -947,15 +1049,14 @@ async function performReload(actionType, bypassCache = false) {
         try {
           const activeDomain = new URL(activeTab.url).hostname;
           const tabs = await chrome.tabs.query({ currentWindow: true });
-          for (const tab of tabs) {
+          const domainTabs = tabs.filter((tab) => {
             try {
-              if (tab.url && new URL(tab.url).hostname === activeDomain) {
-                await reloadTab(tab.id, bypassCache);
-              }
-            } catch (e) {
-              // Ignore invalid URLs
+              return Boolean(tab.url && new URL(tab.url).hostname === activeDomain);
+            } catch {
+              return false;
             }
-          }
+          });
+          await Promise.allSettled(domainTabs.map((tab) => reloadTab(tab.id, bypassCache)));
         } catch (e) {
           console.error("Error parsing active tab URL", e);
         }
@@ -967,11 +1068,8 @@ async function performReload(actionType, bypassCache = false) {
       if (activeTab) {
         const tabs = await chrome.tabs.query({ currentWindow: true });
         const activeIndex = activeTab.index;
-        for (const tab of tabs) {
-          if (tab.index < activeIndex) {
-            await reloadTab(tab.id, bypassCache);
-          }
-        }
+        const leftTabs = tabs.filter((tab) => tab.index < activeIndex);
+        await Promise.allSettled(leftTabs.map((tab) => reloadTab(tab.id, bypassCache)));
       }
       break;
     }
@@ -980,11 +1078,8 @@ async function performReload(actionType, bypassCache = false) {
       if (activeTab) {
         const tabs = await chrome.tabs.query({ currentWindow: true });
         const activeIndex = activeTab.index;
-        for (const tab of tabs) {
-          if (tab.index > activeIndex) {
-            await reloadTab(tab.id, bypassCache);
-          }
-        }
+        const rightTabs = tabs.filter((tab) => tab.index > activeIndex);
+        await Promise.allSettled(rightTabs.map((tab) => reloadTab(tab.id, bypassCache)));
       }
       break;
     }
@@ -992,11 +1087,8 @@ async function performReload(actionType, bypassCache = false) {
     case 'others': {
       if (activeTab) {
         const tabs = await chrome.tabs.query({ currentWindow: true });
-        for (const tab of tabs) {
-          if (tab.id !== activeTab.id) {
-            await reloadTab(tab.id, bypassCache);
-          }
-        }
+        const otherTabs = tabs.filter((tab) => tab.id !== activeTab.id);
+        await Promise.allSettled(otherTabs.map((tab) => reloadTab(tab.id, bypassCache)));
       }
       break;
     }
@@ -1019,9 +1111,7 @@ async function performReload(actionType, bypassCache = false) {
       });
 
       if (targetTabs.length > 0) {
-        for (const tab of targetTabs) {
-          await reloadTab(tab.id, bypassCache);
-        }
+        await Promise.allSettled(targetTabs.map((tab) => reloadTab(tab.id, bypassCache)));
       }
       break;
     }
@@ -1046,11 +1136,14 @@ const CONTEXT_MENUS = [
 
 function createContextMenus() {
   chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
     for (const menu of CONTEXT_MENUS) {
       const { contexts = ['action'], ...rest } = menu;
       chrome.contextMenus.create({
         ...rest,
         contexts
+      }, () => {
+        void chrome.runtime.lastError;
       });
     }
   });
@@ -1129,7 +1222,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         await chrome.action.setBadgeText({ text: 'SET' });
         await chrome.action.setBadgeBackgroundColor({ color: '#00F0FF' });
         setTimeout(() => {
-          chrome.action.setBadgeText({ text: '' });
+          updateBadge();
         }, 2000);
       } catch (e) {
         console.error("Failed to set badge feedback:", e);
@@ -2039,7 +2132,14 @@ function extractMainDomain(hostname) {
   return lastTwo;
 }
 
-async function syncDarkModePreloadScript() {
+let preloadSyncChain = Promise.resolve();
+
+function syncDarkModePreloadScript() {
+  preloadSyncChain = preloadSyncChain.then(() => runSyncDarkModePreloadScript()).catch(() => {});
+  return preloadSyncChain;
+}
+
+async function runSyncDarkModePreloadScript() {
   try {
     const { darkModeConfig } = await chrome.storage.local.get('darkModeConfig');
     const isEnabled = Boolean(darkModeConfig && darkModeConfig.enabled);

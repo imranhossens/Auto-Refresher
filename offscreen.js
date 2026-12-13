@@ -34,9 +34,18 @@ function startAlarm() {
   if (ringing) return;
   ringing = true;
   if (!ctx) ctx = new AudioContext();
-  if (ctx.state === "suspended") ctx.resume();
-  beep();
-  beepTimer = setInterval(beep, 400);
+  const beginLoop = () => {
+    if (!ringing) return;
+    beep();
+    if (!beepTimer) {
+      beepTimer = setInterval(beep, 400);
+    }
+  };
+  if (ctx.state === "suspended") {
+    ctx.resume().then(beginLoop).catch(() => {});
+  } else {
+    beginLoop();
+  }
 }
 
 function stopAlarm() {

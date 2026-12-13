@@ -29,9 +29,10 @@
           if (now - lastWriteTime > 60000) {
             lastWriteTime = now;
             try {
-              chrome.runtime.sendMessage({ type: 'recordSyncActivity', domain: matchedDomain });
+              const p = chrome.runtime.sendMessage({ type: 'recordSyncActivity', domain: matchedDomain });
+              if (p && typeof p.catch === 'function') p.catch(() => {});
             } catch (err) {
-              console.error('[Auto Refresher] Failed to send activity message:', err);
+              // Ignore context invalidation
             }
           }
         };
@@ -44,7 +45,7 @@
         window.addEventListener('focus', recordActivity);
 
         // A page load counts as user activity (manual F5, navigation, opening
-        // the tab) — except when this extension's own job triggered the
+        // the tab) - except when this extension's own job triggered the
         // reload, which background.js flags beforehand. Without that check the
         // job would mark itself active and block its own next refresh.
         let selfReload = false;

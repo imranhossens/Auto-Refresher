@@ -26,7 +26,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateWarningState(val);
     
     // Notify service worker to update the toolbar action behavior
-    chrome.runtime.sendMessage({ type: 'settingsChanged' });
+    chrome.runtime.sendMessage({ type: 'settingsChanged' }).catch(() => {});
   });
 
   function updateWarningState(behavior) {
@@ -445,11 +445,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  // Initial render
-  await renderTimers();
-  await renderShortcuts();
-  await renderTargetLinks();
-  await initOptionsGroups();
+  // Initial render (parallelized for instant dashboard load)
+  await Promise.all([
+    renderTimers(),
+    renderShortcuts(),
+    renderTargetLinks(),
+    initOptionsGroups(),
+  ]);
 
   try {
     const { highlightSection } = await chrome.storage.local.get("highlightSection");
@@ -478,6 +480,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       if (changes.specificUrls || changes.specificUrl) {
         renderTargetLinks();
+      }
+      if (changes.bypassCache) {
+        toggleBypassCache.checked = Boolean(changes.bypassCache.newValue);
       }
       if (changes.linkGroups) {
         // Rerender groups in options page when modified
@@ -758,7 +763,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (groups.length === 0) {
         groupsListContainer.innerHTML = `
           <div class="empty-message group-empty-box">
-            📁 No link groups created yet. Create a group above to organize your URLs!
+            No link groups created yet. Create a group above to organize your URLs!
           </div>
         `;
         return;
@@ -834,11 +839,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             }
 
             const renderNormalView = () => {
+              const safeHref = /^https?:\/\//i.test(link.url) ? link.url : "#";
               item.innerHTML = `
                 <div class="options-link-info">
-                  <img class="options-link-favicon" src="${faviconUrl}" onerror="this.src='../icons/icon16.png'" />
+                  <img class="options-link-favicon" src="${escapeHtml(faviconUrl)}" />
                   <div class="options-link-details">
-                    <a href="${escapeHtml(link.url)}" target="_blank" class="options-link-anchor" title="${escapeHtml(link.url)}">${escapeHtml(link.title || link.url)}</a>
+                    <a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer" class="options-link-anchor" title="${escapeHtml(link.url)}">${escapeHtml(link.title || link.url)}</a>
                     ${link.title && link.title !== link.url ? `<span class="options-link-suburl" title="${escapeHtml(link.url)}">${escapeHtml(link.url)}</span>` : ''}
                   </div>
                 </div>
@@ -857,6 +863,13 @@ document.addEventListener('DOMContentLoaded', async () => {
                   </button>
                 </div>
               `;
+
+              const faviconImg = item.querySelector(".options-link-favicon");
+              if (faviconImg) {
+                faviconImg.addEventListener("error", () => {
+                  faviconImg.src = "../icons/icon16.png";
+                }, { once: true });
+              }
 
               item.querySelector(".btn-edit-options-link").addEventListener("click", () => {
                 renderEditView();
@@ -1102,14 +1115,33 @@ document.addEventListener('DOMContentLoaded', async () => {
       await chrome.storage.local.set({ syncEnabled: toggleSyncEnabled.checked });
     });
 
-    // Token Change
+    // Token Change (debounced to avoid spamming storage on every keystroke)
     if (inputSyncToken) {
-      inputSyncToken.addEventListener('input', async () => {
+      let syncTokenTimer = null;
+      const persistSyncToken = async () => {
         // Drop the old status too, otherwise a stale error from the previous
         // token keeps showing until the next read/write happens.
         await chrome.storage.local.remove('syncStatus');
         await chrome.storage.local.set({ syncToken: inputSyncToken.value.trim() });
+      };
+      inputSyncToken.addEventListener('input', () => {
+        clearTimeout(syncTokenTimer);
+        syncTokenTimer = setTimeout(persistSyncToken, 300);
       });
+      inputSyncToken.addEventListener('change', () => {
+        clearTimeout(syncTokenTimer);
+        persistSyncToken();
+      });
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...options, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     // Token Generate Button
@@ -1123,7 +1155,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         btnGenerateSyncToken.disabled = true;
         await chrome.storage.local.remove('syncStatus');
         try {
-          const response = await fetch('https://kvdb.io/', {
+          const response = await fetchWithTimeout('https://kvdb.io/', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: 'email=sync@autorefresh.extension'
@@ -1131,9 +1163,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           const token = response.ok ? (await response.text()).trim() : '';
           if (!token) throw new Error(`bucket creation failed (HTTP ${response.status})`);
 
-          // A bucket that can't be written to is worse than no token at all —
+          // A bucket that can't be written to is worse than no token at all:
           // prove it works before saving it, instead of failing silently later.
-          const probe = await fetch(`https://kvdb.io/${encodeURIComponent(token)}/__sync_probe`, {
+          const probe = await fetchWithTimeout(`https://kvdb.io/${encodeURIComponent(token)}/__sync_probe`, {
             method: 'POST',
             body: 'probe',
           });
@@ -1145,7 +1177,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           // Keep the token empty so the working built-in browser sync is used.
           inputSyncToken.value = '';
           await chrome.storage.local.set({ syncToken: '' });
-          alert(`Sync token service unavailable — ${err.message}.\n\nNo token is needed: the extension uses built-in browser sync, which works across devices signed into the same browser account.`);
+          const errMsg = err.name === 'AbortError' ? 'request timed out' : err.message;
+          alert(`Sync token service unavailable - ${errMsg}.\n\nNo token is needed: the extension uses built-in browser sync, which works across devices signed into the same browser account.`);
         } finally {
           btnGenerateSyncToken.textContent = 'Generate';
           btnGenerateSyncToken.disabled = false;

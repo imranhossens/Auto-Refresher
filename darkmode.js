@@ -855,6 +855,7 @@
       return;
     }
 
+    if (imgProbeCache.size > 600) imgProbeCache.clear();
     imgProbeCache.set(url, 'pending');
     imgProbeWaiters.set(url, new Set([el]));
     try {
