@@ -19,8 +19,8 @@
 
   const DEFAULT_CONFIG = {
     enabled: false,
-    applyAll: false,
-    mode: 'smart', // 'smart' | 'amoled' | 'dim'
+    applyAll: true,
+    mode: 'smart', // 'smart' | 'charcoal' | 'dim' | 'invert'
     brightness: 100,
     contrast: 100,
     sepia: 0,
@@ -41,7 +41,8 @@
       label: 'Alt+Shift+D'
     },
     siteRules: {},
-    pageRules: {}
+    pageRules: {},
+    sitePrefs: {}
   };
 
   const MULTI_PART_TLDS = new Set([
@@ -66,6 +67,7 @@
     'background-color',
     'background-image',
     'color',
+    '-webkit-text-fill-color',
     'border-top-color',
     'border-right-color',
     'border-bottom-color',
@@ -211,6 +213,31 @@
     }
   }
 
+  function getEffectiveSitePrefs(config) {
+    if (!config || !config.sitePrefs) return null;
+    const hostKey = getHostKey();
+    if (!hostKey) return null;
+    if (config.sitePrefs[hostKey]) return config.sitePrefs[hostKey];
+    const noWww = hostKey.replace(/^www\./, '');
+    if (config.sitePrefs[noWww]) return config.sitePrefs[noWww];
+    const main = getMainDomain(hostKey);
+    if (main && config.sitePrefs[main]) return config.sitePrefs[main];
+    return null;
+  }
+
+  function resolveEffectiveConfig(config) {
+    const prefs = getEffectiveSitePrefs(config);
+    if (!prefs) return config;
+    return {
+      ...config,
+      mode: prefs.mode || config.mode,
+      brightness: typeof prefs.brightness === 'number' ? prefs.brightness : config.brightness,
+      contrast: typeof prefs.contrast === 'number' ? prefs.contrast : config.contrast,
+      sepia: typeof prefs.sepia === 'number' ? prefs.sepia : config.sepia,
+      dimImages: typeof prefs.dimImages === 'boolean' ? prefs.dimImages : config.dimImages
+    };
+  }
+
   function findSiteRule(siteRules, hostKey) {
     if (!siteRules || !hostKey) return null;
     if (siteRules[hostKey]) return { key: hostKey, value: siteRules[hostKey] };
@@ -243,19 +270,152 @@
 
   // ---- Perceptual Color Math ----
 
+  function clamp255(v) {
+    return Math.max(0, Math.min(255, Math.round(v)));
+  }
+
+  function linearToSrgbByte(c) {
+    const clamped = Math.max(0, Math.min(1, c));
+    const s = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+    return clamp255(s * 255);
+  }
+
+  function oklabToRgba(L, a, b, alpha) {
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+    const l3 = l_ * l_ * l_;
+    const m3 = m_ * m_ * m_;
+    const s3 = s_ * s_ * s_;
+    const r = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    const g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    const bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+    return {
+      r: linearToSrgbByte(r),
+      g: linearToSrgbByte(g),
+      b: linearToSrgbByte(bl),
+      a: alpha
+    };
+  }
+
+  function parseAlphaToken(tok) {
+    if (tok === undefined || tok === null || tok === '') return 1;
+    const trimmed = String(tok).trim();
+    const val = trimmed.endsWith('%') ? parseFloat(trimmed) / 100 : parseFloat(trimmed);
+    return isNaN(val) ? 1 : Math.max(0, Math.min(1, val));
+  }
+
   function parseRgba(str) {
     if (!str || str === 'none' || str === 'transparent') return null;
-    const m = str.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[\s,/]+([\d.]+%?))?\s*\)/i);
-    if (!m) return null;
-    const r = Math.max(0, Math.min(255, parseFloat(m[1])));
-    const g = Math.max(0, Math.min(255, parseFloat(m[2])));
-    const b = Math.max(0, Math.min(255, parseFloat(m[3])));
-    let a = 1;
-    if (m[4] !== undefined) {
-      a = m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
+    const trimmed = str.trim();
+    const lower = trimmed.toLowerCase();
+
+    // Fast path: rgb() / rgba()
+    if (lower.startsWith('rgb')) {
+      const m = trimmed.match(/rgba?\(\s*([\d.]+%?)[,\s]+([\d.]+%?)[,\s]+([\d.]+%?)(?:[\s,/]+([\d.]+%?))?\s*\)/i);
+      if (!m) return null;
+      const ch = (t) => t.endsWith('%') ? (parseFloat(t) / 100) * 255 : parseFloat(t);
+      const r = Math.max(0, Math.min(255, ch(m[1])));
+      const g = Math.max(0, Math.min(255, ch(m[2])));
+      const b = Math.max(0, Math.min(255, ch(m[3])));
+      const a = parseAlphaToken(m[4]);
+      if (isNaN(r) || isNaN(g) || isNaN(b)) return null;
+      return { r, g, b, a };
     }
-    if (isNaN(r) || isNaN(g) || isNaN(b) || isNaN(a)) return null;
-    return { r, g, b, a };
+
+    // Modern CSS: oklch(L C H [/ A]) (Tailwind v4, Radix, Shadcn, Chrome 111+)
+    if (lower.startsWith('oklch(')) {
+      const m = trimmed.match(/oklch\(\s*([\d.]+%?)\s+([\d.]+%?)\s+([\d.-]+(?:deg|rad|grad|turn)?|none)(?:\s*\/\s*([\d.]+%?))?\s*\)/i);
+      if (!m) return null;
+      const L = m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1]);
+      const C = m[2].endsWith('%') ? (parseFloat(m[2]) / 100) * 0.4 : parseFloat(m[2]);
+      let hDeg = 0;
+      if (m[3] && m[3].toLowerCase() !== 'none') {
+        const rawH = m[3].toLowerCase();
+        if (rawH.endsWith('rad')) hDeg = (parseFloat(rawH) * 180) / Math.PI;
+        else if (rawH.endsWith('turn')) hDeg = parseFloat(rawH) * 360;
+        else if (rawH.endsWith('grad')) hDeg = parseFloat(rawH) * 0.9;
+        else hDeg = parseFloat(rawH);
+      }
+      if (isNaN(L) || isNaN(C) || isNaN(hDeg)) return null;
+      const hRad = (hDeg * Math.PI) / 180;
+      return oklabToRgba(L, C * Math.cos(hRad), C * Math.sin(hRad), parseAlphaToken(m[4]));
+    }
+
+    // Modern CSS: oklab(L a b [/ A])
+    if (lower.startsWith('oklab(')) {
+      const m = trimmed.match(/oklab\(\s*([\d.]+%?)\s+([\d.-]+%?)\s+([\d.-]+%?)(?:\s*\/\s*([\d.]+%?))?\s*\)/i);
+      if (!m) return null;
+      const L = m[1].endsWith('%') ? parseFloat(m[1]) / 100 : parseFloat(m[1]);
+      const a = m[2].endsWith('%') ? (parseFloat(m[2]) / 100) * 0.4 : parseFloat(m[2]);
+      const b = m[3].endsWith('%') ? (parseFloat(m[3]) / 100) * 0.4 : parseFloat(m[3]);
+      if (isNaN(L) || isNaN(a) || isNaN(b)) return null;
+      return oklabToRgba(L, a, b, parseAlphaToken(m[4]));
+    }
+
+    // Modern CSS: color(srgb r g b [/ A]) or color(display-p3 r g b [/ A])
+    if (lower.startsWith('color(')) {
+      const m = trimmed.match(/color\(\s*(?:srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020)\s+([\d.-]+%?)\s+([\d.-]+%?)\s+([\d.-]+%?)(?:\s*\/\s*([\d.]+%?))?\s*\)/i);
+      if (!m) return null;
+      const toByte = (t) => clamp255((t.endsWith('%') ? parseFloat(t) / 100 : parseFloat(t)) * 255);
+      const r = toByte(m[1]);
+      const g = toByte(m[2]);
+      const b = toByte(m[3]);
+      if (isNaN(r) || isNaN(g) || isNaN(b)) return null;
+      return { r, g, b, a: parseAlphaToken(m[4]) };
+    }
+
+    // Modern CSS: lab(L a b [/ A]) & lch(L C H [/ A])
+    if (lower.startsWith('lab(') || lower.startsWith('lch(')) {
+      const isLch = lower.startsWith('lch(');
+      const m = trimmed.match(/(?:lab|lch)\(\s*([\d.]+%?)\s+([\d.-]+%?)\s+([\d.-]+(?:deg|rad|grad|turn)?|none)(?:\s*\/\s*([\d.]+%?))?\s*\)/i);
+      if (!m) return null;
+      const L = m[1].endsWith('%') ? parseFloat(m[1]) : parseFloat(m[1]);
+      let aVal = 0, bVal = 0;
+      if (isLch) {
+        const C = m[2].endsWith('%') ? (parseFloat(m[2]) / 100) * 150 : parseFloat(m[2]);
+        let hDeg = 0;
+        if (m[3] && m[3].toLowerCase() !== 'none') {
+          const rawH = m[3].toLowerCase();
+          if (rawH.endsWith('rad')) hDeg = (parseFloat(rawH) * 180) / Math.PI;
+          else if (rawH.endsWith('turn')) hDeg = parseFloat(rawH) * 360;
+          else if (rawH.endsWith('grad')) hDeg = parseFloat(rawH) * 0.9;
+          else hDeg = parseFloat(rawH);
+        }
+        const hRad = (hDeg * Math.PI) / 180;
+        aVal = C * Math.cos(hRad);
+        bVal = C * Math.sin(hRad);
+      } else {
+        aVal = m[2].endsWith('%') ? (parseFloat(m[2]) / 100) * 125 : parseFloat(m[2]);
+        bVal = m[3].endsWith('%') ? (parseFloat(m[3]) / 100) * 125 : parseFloat(m[3]);
+      }
+      if (isNaN(L) || isNaN(aVal) || isNaN(bVal)) return null;
+      // CIE Lab (D50) -> XYZ (D50) -> XYZ (D65) -> linear sRGB
+      const fy = (L + 16) / 116;
+      const fx = aVal / 500 + fy;
+      const fz = fy - bVal / 200;
+      const eps = 216 / 24389, kappa = 24389 / 27;
+      const xr = fx * fx * fx > eps ? fx * fx * fx : (116 * fx - 16) / kappa;
+      const yr = L > kappa * eps ? Math.pow((L + 16) / 116, 3) : L / kappa;
+      const zr = fz * fz * fz > eps ? fz * fz * fz : (116 * fz - 16) / kappa;
+      const X = xr * 0.96422, Y = yr * 1.0, Z = zr * 0.82521;
+      const rLin = 3.1338561 * X - 1.6168667 * Y - 0.4906146 * Z;
+      const gLin = -0.9787684 * X + 1.9161415 * Y + 0.0334540 * Z;
+      const bLin = 0.0719453 * X - 0.2289914 * Y + 1.4052427 * Z;
+      return {
+        r: linearToSrgbByte(rLin),
+        g: linearToSrgbByte(gLin),
+        b: linearToSrgbByte(bLin),
+        a: parseAlphaToken(m[4])
+      };
+    }
+
+    // hsl() / hsla()
+    if (lower.startsWith('hsl')) {
+      return parseHslColor(trimmed);
+    }
+
+    return null;
   }
 
   function rgbToHsl(r, g, b) {
@@ -322,29 +482,47 @@
       return { changed: false, css: null, keepText: true, bgLum: origLum };
     }
 
-    // 2. Already dark background -> keep unchanged, and preserve its foreground text!
+    // 2. Already dark background
     if (l <= 0.28) {
       // If a dark surface has very low alpha (e.g. rgba(0,0,0,0.08) subtle gray card/shape on white),
       // invert it into a visible subtle light tint on pure black so it never disappears!
       if (rgba.a <= 0.32 && chroma < 0.15) {
-        const liftedAlpha = Math.min(0.32, rgba.a * 1.9 + 0.07);
+        const liftedAlpha = Math.min(0.24, rgba.a * 1.5 + 0.05);
         return {
           changed: true,
-          css: formatRgba(235, 238, 246, liftedAlpha),
+          css: formatRgba(225, 230, 240, liftedAlpha),
           keepText: false,
-          bgLum: liftedAlpha * 0.18
+          bgLum: liftedAlpha * 0.14
+        };
+      }
+      // In Pure Black mode, deepen neutral dark-gray panels/banners (e.g. #44474a, #3c4043, #2b2e35)
+      // into solid dark obsidian so there are no washed-out gray patches!
+      if (isPureBlack && chroma < 0.12 && l > 0.05) {
+        const targetL = isInteractiveButton
+          ? Math.min(0.11, Math.max(0.075, l * 0.42))
+          : Math.min(0.075, Math.max(0.025, l * 0.26));
+        const rgb = hslToRgb(225, 0.08, targetL);
+        return {
+          changed: true,
+          css: formatRgba(rgb.r, rgb.g, rgb.b, rgba.a),
+          keepText: false,
+          bgLum: relativeLuminance(rgb.r, rgb.g, rgb.b)
         };
       }
       return { changed: false, css: null, keepText: true, bgLum: origLum };
     }
 
-    // 3. Light pastel / tinted alert surface (e.g., Apple light-blue info banner #eaf4ff, light-red alert)
-    if (l > 0.72 && chroma >= 0.04) {
+    // 3. Light pastel / tinted surface (e.g., Gmail selected row #d3e3fd, info banners)
+    // In Pure Black mode, keep these as sleek very-dark obsidian surfaces with minimal tint
+    // so the whole app stays unified black while still clearly identifying selected rows & sections!
+    if (l > 0.72 && chroma >= (isPureBlack ? 0.16 : 0.08)) {
       const targetL = isPureBlack
-        ? 0.14 + (1 - l) * 0.28
-        : 0.16 + (1 - l) * 0.26;
-      const targetS = Math.max(0.28, Math.min(0.60, s * 0.65));
-      const rgb = hslToRgb(h, targetS, Math.min(0.26, targetL));
+        ? 0.085 + (1 - l) * 0.14
+        : 0.14 + (1 - l) * 0.22;
+      const targetS = isPureBlack
+        ? Math.min(0.16, s * 0.22)
+        : Math.max(0.24, Math.min(0.52, s * 0.58));
+      const rgb = hslToRgb(h, targetS, Math.min(isPureBlack ? 0.13 : 0.24, targetL));
       return {
         changed: true,
         css: formatRgba(rgb.r, rgb.g, rgb.b, rgba.a),
@@ -356,8 +534,17 @@
     // 4. Light neutral surface (white, off-white, light gray) -> Pure solid #000000 base with clear column/card separation
     if (l > 0.50) {
       if (isPureBlack) {
-        // Pure white (#ffffff / #fcfcfc) -> pure solid #000000
-        if (l >= 0.985) {
+        // White / light interactive buttons -> elevated solid dark button (#141720) instead of pure #000000 black hole!
+        if (isInteractiveButton && l >= 0.90) {
+          return {
+            changed: true,
+            css: formatRgba(20, 23, 32, rgba.a),
+            keepText: false,
+            bgLum: 0.009
+          };
+        }
+        // Pure white & near-white (#ffffff / #fafafa) -> pure solid #000000
+        if (l >= 0.96) {
           return {
             changed: true,
             css: formatRgba(0, 0, 0, rgba.a),
@@ -365,27 +552,27 @@
             bgLum: 0
           };
         }
-        // Subtle off-white sidebars, secondary columns, headers (#f8f9fa, #f5f5f7, #f1f3f4) -> #0b0d11
-        if (l >= 0.93) {
+        // Subtle off-white sidebars, secondary columns, headers (#f8f9fa, #f5f5f7, #f1f3f4) -> #07080b
+        if (l >= 0.88) {
           return {
             changed: true,
-            css: formatRgba(11, 13, 17, rgba.a),
+            css: formatRgba(7, 8, 11, rgba.a),
             keepText: false,
-            bgLum: 0.004
+            bgLum: 0.002
           };
         }
-        // Distinct light-gray cards, chips, table headers, hover rows (#e8eaed, #e5e7eb, #dadce0) -> #161920
-        if (l >= 0.82) {
+        // Distinct light-gray cards, chips, table headers, banners (#e8eaed, #e5e7eb, #dadce0) -> #0e1016
+        if (l >= 0.72) {
           return {
             changed: true,
-            css: formatRgba(22, 25, 32, rgba.a),
+            css: formatRgba(14, 16, 22, rgba.a),
             keepText: false,
-            bgLum: 0.011
+            bgLum: 0.005
           };
         }
-        // Mid-light gray surfaces -> #1e222c..#282d3a
-        const targetL = Math.min(0.18, 0.11 + (0.82 - l) * 0.22);
-        const rgb = hslToRgb(225, 0.10, targetL);
+        // Mid-light gray surfaces -> deep solid dark #12151c..#161922
+        const targetL = Math.min(0.095, 0.065 + (0.72 - l) * 0.12);
+        const rgb = hslToRgb(225, 0.09, targetL);
         return {
           changed: true,
           css: formatRgba(rgb.r, rgb.g, rgb.b, rgba.a),
@@ -410,7 +597,7 @@
 
     // 5. Mid-gray neutral surface (0.28 < l <= 0.50)
     if (chroma < 0.14) {
-      const targetL = isPureBlack ? Math.max(0.08, l * 0.35) : Math.max(0.17, l * 0.58);
+      const targetL = isPureBlack ? Math.min(0.085, Math.max(0.04, l * 0.17)) : Math.max(0.17, l * 0.58);
       const rgb = hslToRgb(h, Math.min(0.12, s), targetL);
       return {
         changed: true,
@@ -425,44 +612,51 @@
   }
 
   // Transform text or monochrome icon foreground color for full visibility on dark surfaces
-  function transformForegroundColor(rgba, keepText, bgLum) {
+  function transformForegroundColor(rgba, keepText, bgLum, isIcon = false) {
     if (!rgba || rgba.a < 0.05) return null;
 
     const { h, s, l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
     const lum = relativeLuminance(rgba.r, rgba.g, rgba.b);
     const effectiveBgLum = typeof bgLum === 'number' ? bgLum : 0.015;
 
-    // Inside a preserved colored button/badge or bright banner:
-    // Only keep exact original text if the background itself is actually bright enough
+    // Inside a preserved bright colored button/badge or bright banner (e.g. yellow/cyan/white-badge):
+    // Keep exact original dark text/icons because the surface itself is bright!
     if (keepText && effectiveBgLum > 0.18) {
       return null;
     }
 
     // Contrast ratio helper (WCAG)
     const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    const minContrast = isIcon ? 3.5 : 4.5;
+
+    // Boost low-alpha dark/neutral foregrounds (e.g. Material rgba(0,0,0,0.54) icons/labels)
+    // so they never look dim or washed out against dark backgrounds.
+    const boostedAlpha = rgba.a < 0.72
+      ? Math.min(0.92, Math.max(rgba.a, rgba.a * 1.28 + 0.14))
+      : rgba.a;
 
     // Already well-visible light or bright color on dark surface -> keep exact original color!
-    if (contrastRatio(lum, effectiveBgLum) >= 4.5 && l >= 0.55) {
+    if (contrastRatio(lum, effectiveBgLum) >= minContrast && l >= 0.55 && rgba.a >= 0.72) {
       return null;
     }
 
     // Colored text / links / colored icons (blue links, red errors, green statuses, orange warnings)
     if (chroma >= 0.14 || s >= 0.30) {
       // Preserve exact hue & vividness, only lift lightness until cleanly visible on dark!
-      if (l >= 0.60 && contrastRatio(lum, effectiveBgLum) >= 4.2) {
+      if (l >= 0.60 && contrastRatio(lum, effectiveBgLum) >= (isIcon ? 3.5 : 4.2) && rgba.a >= 0.72) {
         return null;
       }
-      const targetL = Math.max(0.64, Math.min(0.76, 0.62 + (0.55 - Math.min(0.55, l)) * 0.22));
-      const targetS = Math.min(0.95, Math.max(s, 0.55));
+      const targetL = Math.max(0.66, Math.min(0.78, 0.64 + (0.55 - Math.min(0.55, l)) * 0.22));
+      const targetS = Math.min(0.95, Math.max(s, 0.58));
       const rgb = hslToRgb(h, targetS, targetL);
-      return formatRgba(rgb.r, rgb.g, rgb.b, rgba.a);
+      return formatRgba(rgb.r, rgb.g, rgb.b, boostedAlpha);
     }
 
-    // Dark or mid-gray neutral text -> crisp high-visibility light text
-    if (l < 0.68) {
-      const targetL = Math.max(0.72, Math.min(0.95, 0.95 - l * 0.35));
+    // Dark or mid-gray neutral text / monochrome icon -> crisp high-visibility light foreground
+    if (l < 0.70 || rgba.a < 0.72) {
+      const targetL = Math.max(0.76, Math.min(0.96, 0.96 - Math.min(l, 0.65) * 0.30));
       const rgb = hslToRgb(220, 0.08, targetL);
-      return formatRgba(rgb.r, rgb.g, rgb.b, rgba.a);
+      return formatRgba(rgb.r, rgb.g, rgb.b, boostedAlpha);
     }
 
     return null;
@@ -507,57 +701,127 @@
     return null;
   }
 
-  function transformGradientBackground(bgImage, isAmoled) {
-    if (!bgImage || bgImage === 'none' || !bgImage.includes('gradient(')) return null;
-    const matches = bgImage.match(/rgba?\([^)]+\)/gi);
-    if (!matches || matches.length === 0) return null;
-
-    // If any stop is a vibrant non-pastel color, keep the entire gradient authentic!
-    let hasLightNeutralStop = false;
-    for (const m of matches) {
-      const rgba = parseRgba(m);
-      if (!rgba || rgba.a < 0.05) continue;
-      const { l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
-      if (chroma >= 0.22 && l <= 0.74) {
-        return { keepText: true, css: null };
+  function splitTopLevelCssCommas(str) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    let inStr = '';
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (inStr) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === inStr) inStr = '';
+      } else if (ch === '"' || ch === "'") {
+        inStr = ch;
+      } else if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        if (depth > 0) depth--;
+      } else if (ch === ',' && depth === 0) {
+        parts.push(str.slice(start, i).trim());
+        start = i + 1;
       }
-      if (l > 0.62) hasLightNeutralStop = true;
     }
-
-    if (!hasLightNeutralStop) return null;
-
-    const transformed = bgImage.replace(/rgba?\([^)]+\)/gi, (token) => {
-      const rgba = parseRgba(token);
-      if (!rgba) return token;
-      const res = transformBackgroundColor(rgba, isAmoled, false);
-      return res.changed && res.css ? res.css : token;
-    });
-
-    if (transformed === bgImage) return null;
-    return { keepText: false, css: transformed };
+    const tail = str.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
   }
 
-  function transformBoxShadow(shadow) {
+  function transformGradientBackground(bgImage, isAmoled, isInteractiveButton = false) {
+    if (!bgImage || bgImage === 'none' || !bgImage.includes('gradient(')) return null;
+    const colorTokenRe = /(?:rgba?|oklch|oklab|lab|lch|hsla?|color)\([^)]+\)/gi;
+    const layers = splitTopLevelCssCommas(bgImage);
+    let anyChanged = false;
+    let firstLayerKeptVibrant = false;
+    let firstLayerLum = null;
+
+    // Transform EACH background-image layer independently!
+    // This fixes gradient-border pill buttons (e.g. linear-gradient(#fff,#fff), linear-gradient(purple,cyan)):
+    // layer 0 (white interior fill) becomes dark while layer 1 (vibrant border) stays 100% authentic!
+    const nextLayers = layers.map((layer, idx) => {
+      if (!layer.includes('gradient(')) return layer;
+      const matches = layer.match(colorTokenRe);
+      if (!matches || matches.length === 0) return layer;
+
+      let hasLightNeutralStop = false;
+      let isVibrantLayer = false;
+      let lumSum = 0;
+      let lumCount = 0;
+      for (const m of matches) {
+        const rgba = parseRgba(m);
+        if (!rgba || rgba.a < 0.05) continue;
+        const { l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
+        lumSum += relativeLuminance(rgba.r, rgba.g, rgba.b);
+        lumCount++;
+        if (chroma >= 0.22 && l <= 0.74) {
+          isVibrantLayer = true;
+        }
+        if (l > 0.62) hasLightNeutralStop = true;
+      }
+
+      if (isVibrantLayer) {
+        if (idx === 0) {
+          firstLayerKeptVibrant = true;
+          firstLayerLum = lumCount > 0 ? lumSum / lumCount : 0.22;
+        }
+        return layer;
+      }
+
+      if (!hasLightNeutralStop) return layer;
+
+      const transformedLayer = layer.replace(colorTokenRe, (token) => {
+        const rgba = parseRgba(token);
+        if (!rgba) return token;
+        const res = transformBackgroundColor(rgba, isAmoled, isInteractiveButton);
+        return res.changed && res.css ? res.css : token;
+      });
+
+      if (transformedLayer !== layer) {
+        anyChanged = true;
+        if (idx === 0) firstLayerLum = isAmoled ? 0.011 : 0.02;
+      }
+      return transformedLayer;
+    });
+
+    if (anyChanged) {
+      return {
+        keepText: firstLayerKeptVibrant,
+        css: nextLayers.join(', '),
+        bgLum: firstLayerLum
+      };
+    }
+    if (firstLayerKeptVibrant) {
+      return { keepText: true, css: null, bgLum: firstLayerLum };
+    }
+    return null;
+  }
+
+  function transformBoxShadow(shadow, needsEdgeRing = false) {
     if (!shadow || shadow === 'none') return null;
     let changed = false;
     // Detect 1px-2px hairline / inset column dividers & card ring shadows (e.g. inset -1px 0 0 rgba(0,0,0,0.12))
     const isHairline = /(?:inset\s+)?(?:-?\d+px\s+){2}0(?:px)?\s+(?:1|2)px|0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px|inset\s+(?:0|-?1px)\s+(?:0|-?1px)\s+0/i.test(shadow);
-    const next = shadow.replace(/rgba?\([^)]+\)/gi, (token) => {
+    const next = shadow.replace(/(?:rgba?|oklch|oklab|hsla?|color)\([^)]+\)/gi, (token) => {
       const rgba = parseRgba(token);
       if (!rgba || rgba.a < 0.04) return token;
       const { l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
       if (chroma < 0.14) {
         if (l > 0.55) {
           changed = true;
-          return formatRgba(255, 255, 255, isHairline ? 0.18 : Math.min(rgba.a, 0.10));
+          return formatRgba(255, 255, 255, isHairline ? 0.20 : Math.min(rgba.a, 0.12));
         }
         if (isHairline && l < 0.25) {
           changed = true;
-          return formatRgba(255, 255, 255, Math.min(0.32, Math.max(0.16, rgba.a * 1.45)));
+          return formatRgba(255, 255, 255, Math.min(0.34, Math.max(0.18, rgba.a * 1.5)));
         }
       }
       return token;
     });
+    // Elevated buttons, dropdowns, modals, and cards that relied solely on dark drop shadows
+    // become invisible on pure black -> add a subtle crisp 1px inset ring for clear boundaries!
+    if (needsEdgeRing && !isHairline) {
+      return `${next}, inset 0 0 0 1px rgba(255, 255, 255, 0.16)`;
+    }
     return changed ? next : null;
   }
 
@@ -590,6 +854,8 @@
     isInternalMutation = true;
     try {
       el.style.setProperty(prop, value, 'important');
+      // Store Chrome's normalized property string so MutationObserver never sees false mismatches (e.g. #1c1e26 vs rgb(28, 30, 38))
+      recordAppliedStyle(el, prop, el.style.getPropertyValue(prop));
       modifiedElements.add(el);
       markStyledThisFrame(el);
       drainOwnMutationRecords();
@@ -635,6 +901,10 @@
       appliedInlineValues.delete(el);
       modifiedElements.delete(el);
       elementContextMap.delete(el);
+      if (el.removeAttribute) {
+        el.removeAttribute('data-ar-dm-icon-before');
+        el.removeAttribute('data-ar-dm-icon-after');
+      }
       drainOwnMutationRecords();
     } finally {
       isInternalMutation = false;
@@ -664,6 +934,10 @@
         originalInlineStyles.delete(el);
         appliedInlineValues.delete(el);
         elementContextMap.delete(el);
+        if (el.removeAttribute) {
+          el.removeAttribute('data-ar-dm-icon-before');
+          el.removeAttribute('data-ar-dm-icon-after');
+        }
       }
       modifiedElements.clear();
       drainOwnMutationRecords();
@@ -674,18 +948,91 @@
 
   // ---- Smart Image / Graphic / Illustration Visibility Probe ----
 
-  function applyGraphicVerdictFilter(el, verdict, dataUri) {
+  function applyGraphicVerdictFilter(el, verdict, dataUri, pseudoAttr = null) {
     if (!el || !currentlyApplied || currentConfig.mode === 'dim') return;
+    if (pseudoAttr) {
+      if (verdict === 'dark-mono' || verdict === 'alpha-dark' || verdict === 'svg-transformed') {
+        el.setAttribute(pseudoAttr, '1');
+        modifiedElements.add(el);
+      }
+      return;
+    }
     if (verdict === 'svg-transformed' && dataUri) {
       if (el.tagName === 'IMG') {
         setTrackedImgSrc(el, dataUri);
+      } else {
+        setTrackedStyle(el, 'background-image', `url("${dataUri}")`);
       }
       return;
     }
     if (verdict === 'dark-mono') {
-      setTrackedStyle(el, 'filter', 'invert(1) brightness(1.08)');
+      setTrackedStyle(el, 'filter', 'invert(1) brightness(1.18)');
     } else if (verdict === 'alpha-dark') {
-      setTrackedStyle(el, 'filter', 'brightness(1.15) contrast(1.05)');
+      setTrackedStyle(el, 'filter', 'brightness(1.18) contrast(1.06)');
+    }
+  }
+
+  function transformInlineSvgDataUri(src) {
+    try {
+      const idx = src.indexOf(',');
+      if (idx === -1) return null;
+      const meta = src.slice(0, idx).toLowerCase();
+      let svgText = src.slice(idx + 1);
+      svgText = meta.includes('base64') ? atob(svgText) : decodeURIComponent(svgText);
+      if (!svgText || svgText.length > 120000 || !svgText.includes('<svg')) return null;
+
+      let transformed = svgText.replace(/mix-blend-mode\s*:\s*(multiply|darken|color-burn)/gi, 'mix-blend-mode: normal');
+      let hasColor = false;
+      let hasDarkNeutral = false;
+      let hasExplicitFill = false;
+
+      const maybeLiftColor = (val) => {
+        const trimmed = val.trim();
+        const lower = trimmed.toLowerCase();
+        if (!trimmed || lower === 'none' || lower.startsWith('url(')) return null;
+        if (lower === 'black' || lower === 'currentcolor') {
+          hasDarkNeutral = true;
+          return '#E8EAED';
+        }
+        const rgba = parseCssRuleColor(trimmed, null);
+        if (!rgba || rgba.a < 0.05) return null;
+        const { l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
+        if (chroma >= 0.15) {
+          hasColor = true;
+          return null;
+        }
+        if (l < 0.55) {
+          hasDarkNeutral = true;
+          return rgba.a < 0.99 ? formatRgba(232, 234, 237, Math.min(0.95, rgba.a * 1.25 + 0.12)) : '#E8EAED';
+        }
+        return null;
+      };
+
+      transformed = transformed.replace(/(fill|stroke)\s*=\s*["']([^"']+)["']/gi, (match, attr, val) => {
+        if (attr.toLowerCase() === 'fill') hasExplicitFill = true;
+        const next = maybeLiftColor(val);
+        return next ? `${attr}="${next}"` : match;
+      });
+      transformed = transformed.replace(/(fill|stroke)\s*:\s*([^;"]+)/gi, (match, prop, val) => {
+        if (prop.toLowerCase() === 'fill') hasExplicitFill = true;
+        const next = maybeLiftColor(val);
+        return next ? `${prop}: ${next}` : match;
+      });
+
+      if (!hasColor && !hasExplicitFill && /<(path|circle|rect|polygon|polyline|line|ellipse|text)\b/i.test(transformed)) {
+        transformed = transformed.replace(/<svg\b/i, '<svg fill="#E8EAED"');
+        hasDarkNeutral = true;
+      }
+
+      if (hasDarkNeutral && transformed !== svgText) {
+        return {
+          kind: 'svg-transformed',
+          dataUri: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(transformed)
+        };
+      }
+      return { kind: analyzeSvgMarkupKind(svgText) };
+    } catch {
+      return null;
     }
   }
 
@@ -775,11 +1122,11 @@
       const { l, chroma } = rgbToHsl(data[i], data[i + 1], data[i + 2]);
       const alphaNorm = a / 255;
 
-      if (alphaNorm < 0.72 && l < 0.55) {
+      if (alphaNorm < 0.72 && l < 0.58) {
         semiAlphaDarkCount++;
       } else if (chroma >= 0.16 && alphaNorm >= 0.45) {
         colorCount++;
-      } else if (l * alphaNorm < 0.34) {
+      } else if (l * alphaNorm < 0.54) {
         opaqueDarkCount++;
       } else {
         brightNeutralCount++;
@@ -836,13 +1183,13 @@
     }
   }
 
-  function probeRemoteImageUrl(el, url) {
+  function probeRemoteImageUrl(el, url, pseudoAttr = null) {
     if (!url || !/^https?:\/\//i.test(url)) return;
     if (/\.(jpe?g)(\?|#|$)/i.test(url)) return;
 
     const cached = imgProbeCache.get(url);
     if (cached && cached !== 'pending') {
-      applyGraphicVerdictFilter(el, cached.kind, cached.dataUri);
+      applyGraphicVerdictFilter(el, cached.kind, cached.dataUri, pseudoAttr);
       return;
     }
     if (cached === 'pending') {
@@ -851,13 +1198,13 @@
         waiters = new Set();
         imgProbeWaiters.set(url, waiters);
       }
-      waiters.add(el);
+      waiters.add({ el, pseudoAttr });
       return;
     }
 
     if (imgProbeCache.size > 600) imgProbeCache.clear();
     imgProbeCache.set(url, 'pending');
-    imgProbeWaiters.set(url, new Set([el]));
+    imgProbeWaiters.set(url, new Set([{ el, pseudoAttr }]));
     try {
       chrome.runtime.sendMessage({ type: 'darkmode-probe-image', url }, (res) => {
         const payload = (!chrome.runtime.lastError && res && res.kind) ? res : { kind: 'normal' };
@@ -865,9 +1212,9 @@
         const waiters = imgProbeWaiters.get(url);
         imgProbeWaiters.delete(url);
         if (waiters) {
-          for (const targetEl of waiters) {
-            if (targetEl && targetEl.isConnected) {
-              applyGraphicVerdictFilter(targetEl, payload.kind, payload.dataUri);
+          for (const item of waiters) {
+            if (item && item.el && item.el.isConnected) {
+              applyGraphicVerdictFilter(item.el, payload.kind, payload.dataUri, item.pseudoAttr);
             }
           }
         }
@@ -894,11 +1241,11 @@
       return;
     }
 
-    // 1. Data-URI SVG (instant, zero CORS)
+    // 1. Data-URI SVG (instant, zero CORS - transforms dark paths while keeping vibrant colors intact!)
     if (src.startsWith('data:image/svg+xml')) {
-      const verdict = classifySvgDataUri(src);
-      imgProbeCache.set(src, { kind: verdict });
-      applyGraphicVerdictFilter(img, verdict);
+      const payload = transformInlineSvgDataUri(src) || { kind: classifySvgDataUri(src) };
+      imgProbeCache.set(src, payload);
+      applyGraphicVerdictFilter(img, payload.kind, payload.dataUri);
       return;
     }
 
@@ -921,7 +1268,7 @@
     if (url.startsWith('data:image/svg+xml')) {
       return classifySvgDataUri(url) === 'dark-mono';
     }
-    return /(?:_black_|_dark_|_grey600|_grey700|_grey800|_gm_grey|\/black\/|material\/system_gm\/[^"']*black)/i.test(url);
+    return /(?:_black(?:_|\.)|-black(?:-|\.)|_dark_|_grey\d*|_gray\d*|_gm_grey|_nv[4-9]00|_n[4-9]00|_p[5-9]00|\/black\/|\/dark\/|material\/system_gm\/[^"']*black|icons\/mail\/gm3\/[^"']*(?:nv[4-9]00|n[4-9]00|p[5-9]00|black|grey|gray)|(?:fill|color)=(?:%23|#)?(?:000|111|222|333|202124|3c4043|444746|5f6368|747775))/i.test(url);
   }
 
   function ensureBgImageGraphicVisibility(el, bgImg, keepText, cs) {
@@ -950,8 +1297,8 @@
     }
 
     if (url.startsWith('data:image/svg+xml')) {
-      const verdict = classifySvgDataUri(url);
-      applyGraphicVerdictFilter(el, verdict);
+      const payload = transformInlineSvgDataUri(url) || { kind: classifySvgDataUri(url) };
+      applyGraphicVerdictFilter(el, payload.kind, payload.dataUri);
       return;
     }
 
@@ -983,13 +1330,16 @@
 
   function isInteractiveButtonElement(el) {
     const tag = el.tagName;
-    if (tag === 'BUTTON') return true;
+    if (tag === 'BUTTON' || tag === 'SUMMARY') return true;
     if (tag === 'INPUT') {
       const t = (el.type || '').toLowerCase();
       return t === 'submit' || t === 'button' || t === 'reset';
     }
     const role = el.getAttribute && el.getAttribute('role');
-    if (role === 'button' || role === 'tab' || role === 'switch') return true;
+    if (role === 'button' || role === 'tab' || role === 'switch' || role === 'menuitem' || role === 'option') return true;
+    if (tag === 'A' && typeof el.className === 'string' && /(?:^|\s|-|_)(?:btn|button|cta)(?:\s|-|_|$)/i.test(el.className)) {
+      return true;
+    }
     return false;
   }
 
@@ -1085,9 +1435,10 @@
       } catch {}
 
       const handleImg = () => {
-        ensureImageIconVisibility(el, parentCtx.keepText);
+        const preserveDarkImg = Boolean(parentCtx.keepText && parentCtx.bgLum > 0.18);
+        ensureImageIconVisibility(el, preserveDarkImg);
         // Optional gentle dimming ONLY for large photos if user enabled dimImages
-        if (currentConfig.dimImages && !parentCtx.keepText) {
+        if (currentConfig.dimImages && !preserveDarkImg) {
           const w = el.naturalWidth || el.width || 0;
           const h = el.naturalHeight || el.height || 0;
           if (w > 220 && h > 120 && !originalInlineStyles.has(el)) {
@@ -1149,20 +1500,17 @@
       // Opaque colored vector shape -> preserve 100% actual color! Only lift very dark saturated tones slightly
       if (chroma >= 0.16) {
         if (l < 0.36) {
-          const next = transformForegroundColor(rgba, false, parentCtx.bgLum);
+          const next = transformForegroundColor(rgba, false, parentCtx.bgLum, true);
           if (next) setTrackedStyle(el, prop, next);
         }
         return;
       }
 
       // Opaque dark neutral gray vector shape (#000, #202124, #3c4043) -> crisp light gray/white
-      if (l < 0.50) {
-        const next = transformForegroundColor({ r: rgba.r, g: rgba.g, b: rgba.b, a: 1 }, false, parentCtx.bgLum);
+      if (l < 0.54) {
+        const next = transformForegroundColor({ r: rgba.r, g: rgba.g, b: rgba.b, a: rgba.a }, false, parentCtx.bgLum, true);
         if (next) {
-          const parsedNext = parseRgba(next);
-          if (parsedNext) {
-            setTrackedStyle(el, prop, formatRgba(parsedNext.r, parsedNext.g, parsedNext.b, rgba.a));
-          }
+          setTrackedStyle(el, prop, next);
         }
       }
     };
@@ -1170,14 +1518,17 @@
     // Handle SVG elements & shapes cleanly:
     // Dark monochrome SVGs become crisp light; colored SVGs and semi-transparent illustrations stay 100% visible!
     if (SVG_SHAPE_TAGS.has(lowerTag)) {
+      const preserveDarkSvg = Boolean(parentCtx.keepText && parentCtx.bgLum > 0.18);
       if (lowerTag === 'stop') {
-        transformSvgPaint(cs.stopColor, cs.stopOpacity, 'stop-color', 'stop-opacity');
+        if (!preserveDarkSvg) {
+          transformSvgPaint(cs.stopColor, cs.stopOpacity, 'stop-color', 'stop-opacity');
+        }
         return;
       }
       if (lowerTag === 'svg') {
-        let svgKeepText = parentCtx.keepText;
-        // Only treat SMALL icons (<= 48px) with an opaque bright backdrop + dark glyph as self-contained badges.
-        // Never skip large illustrations (like Google Play Console graphics)!
+        let svgKeepText = preserveDarkSvg;
+        // Only treat SMALL icons (<= 48px) with a genuinely VISIBLE opaque bright backdrop + dark glyph as self-contained badges.
+        // Guard against invisible bounding boxes like <rect fill="white" fill-opacity="0"/> or opacity="0"!
         if (!svgKeepText) {
           const sw = parseFloat(cs.width) || parseFloat(el.getAttribute('width')) || 0;
           const sh = parseFloat(cs.height) || parseFloat(el.getAttribute('height')) || 0;
@@ -1187,8 +1538,13 @@
             let hasDarkGlyph = false;
             for (let i = 0; i < shapes.length && i < 16; i++) {
               const scs = getComputedStyle(shapes[i]);
+              if (scs.display === 'none' || scs.visibility === 'hidden') continue;
               const f = parseRgba(scs.fill);
-              if (!f || f.a < 0.6) continue;
+              if (!f) continue;
+              const fOp = parseFloat(scs.fillOpacity);
+              const eOp = parseFloat(scs.opacity);
+              const effAlpha = f.a * (isNaN(fOp) ? 1 : fOp) * (isNaN(eOp) ? 1 : eOp);
+              if (effAlpha < 0.6) continue;
               const hsl = rgbToHsl(f.r, f.g, f.b);
               if (hsl.l > 0.88 && hsl.chroma < 0.10) hasBrightBackdrop = true;
               else if (hsl.l < 0.25 && hsl.chroma < 0.15) hasDarkGlyph = true;
@@ -1198,23 +1554,36 @@
             }
           }
         }
-        const svgCtx = { keepText: svgKeepText, bgLum: parentCtx.bgLum };
+        const svgCtx = { keepText: svgKeepText, bgLum: svgKeepText ? Math.max(parentCtx.bgLum, 0.85) : parentCtx.bgLum };
         elementContextMap.set(el, svgCtx);
 
         if (!svgKeepText) {
           const cRgba = parseRgba(cs.color);
-          const nextC = transformForegroundColor(cRgba, false, parentCtx.bgLum);
+          const nextC = transformForegroundColor(cRgba, false, parentCtx.bgLum, true);
           if (nextC) setTrackedStyle(el, 'color', nextC);
-          transformSvgPaint(cs.fill, cs.fillOpacity, 'fill', 'fill-opacity');
-          transformSvgPaint(cs.stroke, cs.strokeOpacity, 'stroke', 'stroke-opacity');
+          const fillAttr = (el.getAttribute('fill') || '').trim().toLowerCase();
+          const strokeAttr = (el.getAttribute('stroke') || '').trim().toLowerCase();
+          if (fillAttr !== 'currentcolor') {
+            transformSvgPaint(cs.fill, cs.fillOpacity, 'fill', 'fill-opacity');
+          }
+          if (strokeAttr !== 'currentcolor') {
+            transformSvgPaint(cs.stroke, cs.strokeOpacity, 'stroke', 'stroke-opacity');
+          }
         }
         return;
       }
 
       elementContextMap.set(el, parentCtx);
-      if (!parentCtx.keepText) {
-        transformSvgPaint(cs.fill, cs.fillOpacity, 'fill', 'fill-opacity');
-        transformSvgPaint(cs.stroke, cs.strokeOpacity, 'stroke', 'stroke-opacity');
+      if (!preserveDarkSvg) {
+        const fillAttr = (el.getAttribute('fill') || '').trim().toLowerCase();
+        const strokeAttr = (el.getAttribute('stroke') || '').trim().toLowerCase();
+        // Preserve currentColor inheritance on child SVG shapes so hover/active CSS states keep working
+        if (fillAttr !== 'currentcolor') {
+          transformSvgPaint(cs.fill, cs.fillOpacity, 'fill', 'fill-opacity');
+        }
+        if (strokeAttr !== 'currentcolor') {
+          transformSvgPaint(cs.stroke, cs.strokeOpacity, 'stroke', 'stroke-opacity');
+        }
       }
       return;
     }
@@ -1228,7 +1597,7 @@
 
     if (hasMaskIcon) {
       if (bgRgba && bgRgba.a >= 0.05) {
-        const nextIconColor = transformForegroundColor(bgRgba, parentCtx.keepText, parentCtx.bgLum);
+        const nextIconColor = transformForegroundColor(bgRgba, parentCtx.keepText, parentCtx.bgLum, true);
         if (nextIconColor) setTrackedStyle(el, 'background-color', nextIconColor);
       }
       elementContextMap.set(el, parentCtx);
@@ -1236,6 +1605,7 @@
     }
 
     // Check background-image (photo vs gradient)
+    const isBtn = isInteractiveButtonElement(el);
     const bgImg = cs.backgroundImage;
     const hasPhotoBg = bgImg && bgImg !== 'none' && /url\(/i.test(bgImg);
     const hasGradientBg = bgImg && bgImg !== 'none' && bgImg.includes('gradient(');
@@ -1244,38 +1614,59 @@
       // Element has a background image/pattern: probe graphic illustrations
       ensureBgImageGraphicVisibility(el, bgImg, false, cs);
     } else if (hasGradientBg) {
-      const gradRes = transformGradientBackground(bgImg, isAmoled);
+      const gradRes = transformGradientBackground(bgImg, isAmoled, isBtn);
       if (gradRes) {
-        if (gradRes.keepText) {
-          myKeepText = true;
-        } else if (gradRes.css) {
+        if (gradRes.css) {
           setTrackedStyle(el, 'background-image', gradRes.css);
-          myKeepText = false;
-          myBgLum = isAmoled ? 0.005 : 0.02;
+          myKeepText = Boolean(gradRes.keepText);
+          myBgLum = typeof gradRes.bgLum === 'number' ? gradRes.bgLum : (isAmoled ? 0.011 : 0.02);
+        } else if (gradRes.keepText) {
+          myKeepText = true;
+          if (typeof gradRes.bgLum === 'number') myBgLum = gradRes.bgLum;
         }
       }
     }
 
     // Transform background-color if present
+    let flattenedLightSurface = false;
+    let appliedSolidDarkBtnRing = false;
+
     if (bgRgba && bgRgba.a >= 0.08) {
-      const isBtn = isInteractiveButtonElement(el);
       const bgRes = transformBackgroundColor(bgRgba, isAmoled, isBtn);
       if (bgRes.changed && bgRes.css) {
         setTrackedStyle(el, 'background-color', bgRes.css);
         myKeepText = false;
-        if (bgRes.bgLum !== null) myBgLum = bgRes.bgLum;
+        if (bgRes.bgLum !== null) {
+          myBgLum = bgRes.bgLum;
+          if (bgRes.bgLum <= 0.012) flattenedLightSurface = true;
+        }
       } else if (bgRes.keepText) {
         myKeepText = true;
         if (bgRes.bgLum !== null) myBgLum = bgRes.bgLum;
         // Keep solid black/very-dark CTA buttons clearly visible against dark surfaces
-        if (isBtn && bgRes.bgLum !== null && bgRes.bgLum < 0.02) {
+        // Use inset box-shadow ring so border:none buttons still get a crisp visible edge!
+        if (isBtn && bgRes.bgLum !== null && bgRes.bgLum < 0.025) {
           const { chroma } = rgbToHsl(bgRgba.r, bgRgba.g, bgRgba.b);
           if (chroma < 0.10) {
             setTrackedStyle(el, 'background-color', isAmoled ? '#1c1e26' : '#262934');
-            setTrackedStyle(el, 'border-top-color', 'rgba(255, 255, 255, 0.22)');
-            setTrackedStyle(el, 'border-right-color', 'rgba(255, 255, 255, 0.22)');
-            setTrackedStyle(el, 'border-bottom-color', 'rgba(255, 255, 255, 0.22)');
-            setTrackedStyle(el, 'border-left-color', 'rgba(255, 255, 255, 0.22)');
+            myBgLum = 0.015;
+            appliedSolidDarkBtnRing = true;
+            const ringShadow = (cs.boxShadow && cs.boxShadow !== 'none')
+              ? `${cs.boxShadow}, inset 0 0 0 1px rgba(255, 255, 255, 0.24)`
+              : 'inset 0 0 0 1px rgba(255, 255, 255, 0.24)';
+            setTrackedStyle(el, 'box-shadow', ringShadow);
+            if (cs.borderTopWidth !== '0px' && cs.borderTopStyle !== 'none') {
+              setTrackedStyle(el, 'border-top-color', 'rgba(255, 255, 255, 0.24)');
+            }
+            if (cs.borderRightWidth !== '0px' && cs.borderRightStyle !== 'none') {
+              setTrackedStyle(el, 'border-right-color', 'rgba(255, 255, 255, 0.24)');
+            }
+            if (cs.borderBottomWidth !== '0px' && cs.borderBottomStyle !== 'none') {
+              setTrackedStyle(el, 'border-bottom-color', 'rgba(255, 255, 255, 0.24)');
+            }
+            if (cs.borderLeftWidth !== '0px' && cs.borderLeftStyle !== 'none') {
+              setTrackedStyle(el, 'border-left-color', 'rgba(255, 255, 255, 0.24)');
+            }
           }
         }
       }
@@ -1284,27 +1675,48 @@
     // Store resolved context for descendants
     elementContextMap.set(el, { keepText: myKeepText, bgLum: myBgLum });
 
-    // Transform text color
+    // Transform text color (also override -webkit-text-fill-color when set to a dark color!)
+    const isIconOnlyBtn = isBtn && el.childElementCount > 0 && !el.textContent.trim();
     const colorRgba = parseRgba(cs.color);
-    const nextColor = transformForegroundColor(colorRgba, myKeepText, myBgLum);
+    const nextColor = transformForegroundColor(colorRgba, myKeepText, myBgLum, isIconOnlyBtn);
     if (nextColor) {
       setTrackedStyle(el, 'color', nextColor);
     }
+    if (cs.webkitTextFillColor && cs.webkitTextFillColor !== cs.color) {
+      const fillRgba = parseRgba(cs.webkitTextFillColor);
+      const nextFillColor = transformForegroundColor(fillRgba, myKeepText, myBgLum, isIconOnlyBtn);
+      if (nextFillColor) {
+        setTrackedStyle(el, '-webkit-text-fill-color', nextFillColor);
+      }
+    } else if (nextColor && cs.webkitTextFillColor) {
+      const fillRgba = parseRgba(cs.webkitTextFillColor);
+      if (fillRgba && fillRgba.a >= 0.05) {
+        const { l } = rgbToHsl(fillRgba.r, fillRgba.g, fillRgba.b);
+        if (l < 0.55) {
+          setTrackedStyle(el, '-webkit-text-fill-color', nextColor);
+        }
+      }
+    }
 
     // Transform visible borders
+    let hasVisibleBorder = false;
     if (cs.borderTopWidth && cs.borderTopWidth !== '0px' && cs.borderTopStyle !== 'none') {
+      hasVisibleBorder = true;
       const next = transformBorderColor(parseRgba(cs.borderTopColor), myKeepText);
       if (next) setTrackedStyle(el, 'border-top-color', next);
     }
     if (cs.borderRightWidth && cs.borderRightWidth !== '0px' && cs.borderRightStyle !== 'none') {
+      hasVisibleBorder = true;
       const next = transformBorderColor(parseRgba(cs.borderRightColor), myKeepText);
       if (next) setTrackedStyle(el, 'border-right-color', next);
     }
     if (cs.borderBottomWidth && cs.borderBottomWidth !== '0px' && cs.borderBottomStyle !== 'none') {
+      hasVisibleBorder = true;
       const next = transformBorderColor(parseRgba(cs.borderBottomColor), myKeepText);
       if (next) setTrackedStyle(el, 'border-bottom-color', next);
     }
     if (cs.borderLeftWidth && cs.borderLeftWidth !== '0px' && cs.borderLeftStyle !== 'none') {
+      hasVisibleBorder = true;
       const next = transformBorderColor(parseRgba(cs.borderLeftColor), myKeepText);
       if (next) setTrackedStyle(el, 'border-left-color', next);
     }
@@ -1313,10 +1725,81 @@
       if (next) setTrackedStyle(el, 'outline-color', next);
     }
 
-    // Clean harsh white glow shadows
-    if (cs.boxShadow && cs.boxShadow !== 'none') {
-      const nextShadow = transformBoxShadow(cs.boxShadow);
+    // Clean harsh white glow shadows & keep elevated shadow-only buttons/menus/cards visible on pure black
+    if (!appliedSolidDarkBtnRing && cs.boxShadow && cs.boxShadow !== 'none') {
+      const role = el.getAttribute ? el.getAttribute('role') : null;
+      const isElevatedUi = isBtn || role === 'menu' || role === 'listbox' || role === 'dialog' || role === 'tooltip';
+      const needsEdgeRing = Boolean(flattenedLightSurface && !hasVisibleBorder && (isElevatedUi || cs.position === 'fixed' || cs.position === 'absolute'));
+      const nextShadow = transformBoxShadow(cs.boxShadow, needsEdgeRing);
       if (nextShadow) setTrackedStyle(el, 'box-shadow', nextShadow);
+    }
+
+    // Inspect ::before / ::after pseudo-element icons on buttons, icon tags & small icon wrappers (e.g. Gmail GM3 rail/checkboxes)
+    if (!myKeepText || myBgLum <= 0.18) {
+      const role = el.getAttribute ? el.getAttribute('role') : null;
+      const isSmallIconBox = (tag === 'DIV' || tag === 'TD') && (() => {
+        const w = parseFloat(cs.width);
+        const h = parseFloat(cs.height);
+        return (!isNaN(w) && w > 0 && w <= 48 && !isNaN(h) && h > 0 && h <= 48) || role === 'checkbox' || role === 'button';
+      })();
+      if (isBtn || tag === 'I' || tag === 'SPAN' || tag === 'A' || isSmallIconBox) {
+        const checkPseudoIcon = (pseudoName, attrName) => {
+          try {
+            const pcs = getComputedStyle(el, pseudoName);
+            if (!pcs || pcs.content === 'none' || pcs.content === 'normal') return;
+            const pBgImg = pcs.backgroundImage || '';
+            const pMask = pcs.maskImage || pcs.webkitMaskImage || '';
+            // 1. Dark monochrome url() icon in ::before/::after (instant regex match + universal pixel probe fallback!)
+            if (pBgImg && /url\(/i.test(pBgImg) && !/invert\(/i.test(pcs.filter || '')) {
+              const m = pBgImg.match(/url\(\s*["']?([^"')]+)["']?\s*\)/i);
+              if (m && m[1]) {
+                const pUrl = m[1].trim();
+                if (isLikelyDarkMonoIconUrl(pUrl)) {
+                  el.setAttribute(attrName, '1');
+                  modifiedElements.add(el);
+                  return;
+                }
+                if (/^https?:\/\//i.test(pUrl)) {
+                  probeRemoteImageUrl(el, pUrl, attrName);
+                  return;
+                }
+              }
+            }
+            // 2. Dark CSS mask-image icon in ::before/::after whose background-color wasn't lifted by sheet rules
+            if (pMask && pMask !== 'none' && !/invert\(/i.test(pcs.filter || '')) {
+              const pBg = parseRgba(pcs.backgroundColor);
+              if (pBg && pBg.a >= 0.1) {
+                const { l, chroma } = rgbToHsl(pBg.r, pBg.g, pBg.b);
+                if (chroma < 0.14 && l < 0.45) {
+                  el.setAttribute(attrName, '1');
+                  modifiedElements.add(el);
+                  return;
+                }
+              }
+            }
+            // 3. Zero-size CSS border-triangle caret (e.g. dropdown arrow with border-top: 5px solid #000)
+            if (pcs.width === '0px' && pcs.height === '0px' && !/invert\(/i.test(pcs.filter || '')) {
+              const sides = [pcs.borderTopColor, pcs.borderRightColor, pcs.borderBottomColor, pcs.borderLeftColor];
+              const widths = [pcs.borderTopWidth, pcs.borderRightWidth, pcs.borderBottomWidth, pcs.borderLeftWidth];
+              for (let s = 0; s < 4; s++) {
+                if (widths[s] && widths[s] !== '0px') {
+                  const br = parseRgba(sides[s]);
+                  if (br && br.a >= 0.4) {
+                    const { l, chroma } = rgbToHsl(br.r, br.g, br.b);
+                    if (chroma < 0.14 && l < 0.42) {
+                      el.setAttribute(attrName, '1');
+                      modifiedElements.add(el);
+                      return;
+                    }
+                  }
+                }
+              }
+            }
+          } catch {}
+        };
+        checkPseudoIcon('::before', 'data-ar-dm-icon-before');
+        checkPseudoIcon('::after', 'data-ar-dm-icon-after');
+      }
     }
 
     // Walk & mirror open Shadow DOM (including adoptedStyleSheets) if present
@@ -1410,8 +1893,11 @@
         isInternalMutation = true;
         try {
           for (let i = 0; i < writes.length; i += 3) {
-            writes[i].style.setProperty(writes[i + 1], writes[i + 2], 'important');
-            markStyledThisFrame(writes[i]);
+            const targetEl = writes[i];
+            const propName = writes[i + 1];
+            targetEl.style.setProperty(propName, writes[i + 2], 'important');
+            recordAppliedStyle(targetEl, propName, targetEl.style.getPropertyValue(propName));
+            markStyledThisFrame(targetEl);
           }
           drainOwnMutationRecords();
         } finally {
@@ -1538,10 +2024,10 @@
       if (isInternalMutation || !currentlyApplied || currentConfig.mode === 'dim') return;
 
       // Detect SPA route changes even when history.pushState ran in the page's MAIN world
+      // Do NOT return early: process this batch's mutations too (e.g. .selected class added on clicked mail row!)
       if (isTopFrame && location.href !== lastUrl) {
         lastUrl = location.href;
         handleUrlChanged();
-        return;
       }
 
       let addedAny = false;
@@ -1582,16 +2068,53 @@
                 appliedInlineValues.delete(target);
                 queueElement(target, false);
                 addedAny = true;
+              } else if (!originalInlineStyles.has(target)) {
+                // Newly revealed tooltip / popover / modal shown via inline style (opacity/transform/display)
+                const role = target.getAttribute ? target.getAttribute('role') : null;
+                if (role === 'tooltip' || role === 'menu' || role === 'dialog' || role === 'listbox' || st.visibility === 'visible' || st.opacity === '1') {
+                  queueSubtree(target, false, 80);
+                  addedAny = true;
+                }
               }
             } else if (m.attributeName === 'bgcolor') {
               if (!styledThisFrame.has(target)) {
                 queueElement(target, true);
                 addedAny = true;
               }
+            } else if (m.attributeName === 'aria-hidden') {
+              // Never strip already-darkened icons when aria-hidden toggles during scroll; only darken newly revealed nodes
+              if (target.getAttribute('aria-hidden') !== 'true') {
+                queueSubtree(target, false, 80);
+                addedAny = true;
+              }
             } else {
-              // Class / state change -> re-evaluate target and immediate descendants synchronously before paint
-              queueSubtree(target, true, 160);
-              addedAny = true;
+              // Class / state change: avoid restoring already-darkened containers on scroll (prevents blinking!)
+              const isStateAttr = m.attributeName !== 'class';
+              const isInteractive = isInteractiveButtonElement(target);
+              if (isStateAttr || isInteractive) {
+                queueSubtree(target, true, 40);
+                addedAny = true;
+              } else {
+                // For container class toggles (e.g. selected mail row or sticky toolbar .is-scrolled),
+                // check target and immediate children for any newly bright background without blinking already-dark nodes!
+                const checkBrightNode = (n) => {
+                  try {
+                    const ncs = getComputedStyle(n);
+                    if (ncs && isBrightNeutralBg(ncs.backgroundColor)) {
+                      queueElement(n, true);
+                    }
+                  } catch {}
+                };
+                checkBrightNode(target);
+                const kids = target.children;
+                if (kids && kids.length > 0) {
+                  for (let k = 0; k < kids.length && k < 12; k++) {
+                    checkBrightNode(kids[k]);
+                  }
+                }
+                queueSubtree(target, false, 160);
+                addedAny = true;
+              }
             }
           }
         }
@@ -1606,7 +2129,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'bgcolor', 'hidden', 'aria-expanded', 'aria-selected', 'data-state', 'data-theme']
+      attributeFilter: ['class', 'style', 'bgcolor', 'hidden', 'open', 'disabled', 'aria-hidden', 'aria-expanded', 'aria-selected', 'aria-pressed', 'aria-current', 'aria-checked', 'data-state', 'data-theme', 'data-active', 'data-selected', 'data-popper-placement', 'data-placement', 'data-open', 'data-visible', 'data-show']
     });
     activeObservers.add(observer);
   }
@@ -1636,6 +2159,24 @@
     if (mode === 'dim') {
       // Dim mode uses the non-layout-breaking backdrop-filter overlay instead of html { filter }
       return '';
+    }
+    if (mode === 'invert') {
+      // Fast Smart Invert compatibility engine for canvas, WebGL, and closed Shadow DOM sites
+      // Double-inverts media so photos, videos, and iframes preserve authentic colors!
+      return `
+        html {
+          color-scheme: dark !important;
+          background-color: #ffffff !important;
+          filter: invert(1) hue-rotate(180deg) !important;
+        }
+        img, video, picture, iframe, embed, object,
+        [role="img"], [style*="background-image"] {
+          filter: invert(1) hue-rotate(180deg) !important;
+        }
+        img svg, svg img {
+          filter: none !important;
+        }
+      `;
     }
 
     const isPureBlack = mode !== 'charcoal';
@@ -1692,6 +2233,15 @@
       [data-ar-dm-hover-after="1"]::after {
         background-color: transparent !important;
       }
+      /* Ensure dark monochrome pseudo-element icons & CSS border carets stay crisp on dark surfaces */
+      [data-ar-dm-icon-before="1"]::before {
+        filter: invert(1) brightness(1.18) !important;
+        opacity: 0.92 !important;
+      }
+      [data-ar-dm-icon-after="1"]::after {
+        filter: invert(1) brightness(1.18) !important;
+        opacity: 0.92 !important;
+      }
       /* Prevent multiply/darken blend modes from turning images & illustrations black */
       img, svg, canvas, [role="img"], g, path, rect, circle {
         mix-blend-mode: normal !important;
@@ -1699,10 +2249,22 @@
       input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="submit"]):not([type="button"]):not([type="reset"]),
       textarea,
       select {
-        background-color: ${bgInput} !important;
         color: ${textMain} !important;
         border-color: ${borderSubtle} !important;
         caret-color: #60a5fa !important;
+      }
+      select {
+        background-color: ${bgInput} !important;
+      }
+      option,
+      optgroup {
+        background-color: ${bgInput} !important;
+        color: ${textMain} !important;
+      }
+      ::file-selector-button {
+        background-color: #1c1e26 !important;
+        color: ${textMain} !important;
+        border: 1px solid ${borderSubtle} !important;
       }
       ::placeholder {
         color: ${textMuted} !important;
@@ -1919,17 +2481,18 @@
     if (s.startsWith('#')) {
       let h = s.slice(1);
       if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
-      if (h.length === 6) {
+      else if (h.length === 4) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2] + h[3] + h[3];
+      if (h.length === 6 || h.length === 8) {
         return {
           r: parseInt(h.slice(0, 2), 16),
           g: parseInt(h.slice(2, 4), 16),
           b: parseInt(h.slice(4, 6), 16),
-          a: 1
+          a: h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1
         };
       }
       return null;
     }
-    if (s.startsWith('rgb')) return parseRgba(s);
+    if (s.startsWith('rgb') || s.startsWith('oklch') || s.startsWith('oklab') || s.startsWith('color(')) return parseRgba(s);
     if (s.startsWith('hsl')) return parseHslColor(s);
     return null;
   }
@@ -1994,7 +2557,7 @@
               }
             } else {
               const { l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
-              if (isHoverRule && l > 0.50 && chroma < 0.14) {
+              if (isHoverRule && ((l > 0.50 && chroma < 0.14) || l > 0.72)) {
                 const imp = st.getPropertyPriority('background-color') ? ' !important' : '';
                 decls.push(`background-color:rgba(255,255,255,0.09)${imp}`);
               } else {
@@ -2014,7 +2577,7 @@
           const cRgba = parseCssRuleColor(st.color, rootCs);
           if (cRgba && cRgba.a >= 0.05) {
             const { l, chroma } = rgbToHsl(cRgba.r, cRgba.g, cRgba.b);
-            if (chroma < 0.14 && l < 0.68) {
+            if ((chroma < 0.14 && l < 0.68) || (chroma >= 0.14 && l < 0.55)) {
               const nextC = transformForegroundColor(cRgba, false, 0);
               if (nextC) {
                 const imp = st.getPropertyPriority('color') ? ' !important' : '';
@@ -2033,8 +2596,8 @@
           const sRgba = parseCssRuleColor(sVal, rootCs);
           if (!sRgba || sRgba.a < 0.05) continue;
           const { l, chroma } = rgbToHsl(sRgba.r, sRgba.g, sRgba.b);
-          if (chroma < 0.14 && l < 0.55) {
-            const nextS = transformForegroundColor(sRgba, false, 0);
+          if ((chroma < 0.14 && l < 0.58) || (chroma >= 0.14 && l < 0.48)) {
+            const nextS = transformForegroundColor(sRgba, false, 0, true);
             if (nextS) {
               const imp = st.getPropertyPriority(sp) ? ' !important' : '';
               decls.push(`${sp}:${nextS}${imp}`);
@@ -2324,7 +2887,7 @@
     const bg = parseRgba(bgStr);
     if (!bg || bg.a < 0.08) return false;
     const { l, chroma } = rgbToHsl(bg.r, bg.g, bg.b);
-    return l > 0.50 && chroma < 0.14;
+    return (l > 0.50 && chroma < 0.14) || l > 0.72;
   }
 
   function handleHoverOrFocusIn(e) {
@@ -2354,7 +2917,7 @@
             const w = parseFloat(cs.width) || 0;
             const h = parseFloat(cs.height) || 0;
             const isSmallIconBtn = w > 0 && w <= 72 && h > 0 && h <= 72;
-            const hoverBg = isSmallIconBtn ? 'transparent' : 'rgb(20, 23, 30)';
+            const hoverBg = isSmallIconBtn ? 'rgba(255, 255, 255, 0.10)' : 'rgb(20, 23, 30)';
             isInternalMutation = true;
             try {
               if (needBg) {
@@ -2378,11 +2941,76 @@
     }
   }
 
+  let scrollGuardTimer = 0;
+  let scrollSettleTimer = 0;
+
+  function runScrollStickyCheck() {
+    if (!currentlyApplied || currentConfig.mode === 'dim' || !document.body) return;
+    try {
+      const candidates = document.body.querySelectorAll('header, nav, [role="toolbar"], [class*="toolbar" i], [class*="header" i], [class*="sticky" i]');
+      let queued = false;
+      for (let i = 0; i < candidates.length && i < 36; i++) {
+        const el = candidates[i];
+        if (!el || !el.isConnected) continue;
+        const cs = getComputedStyle(el);
+        // Only touch elements that actually turned bright white; never restore already-darkened headers!
+        if (isBrightNeutralBg(cs.backgroundColor)) {
+          queueElement(el, true);
+          queueSubtree(el, false, 120);
+          queued = true;
+        }
+      }
+      if (queued && pendingElements.size > 0) {
+        flushPendingQueue(1200);
+      }
+    } catch {}
+  }
+
+  function handleScrollGuard() {
+    if (!currentlyApplied || currentConfig.mode === 'dim') return;
+    // Trailing-only settle check prevents mid-scroll layout thrashing and jumping
+    if (scrollSettleTimer) clearTimeout(scrollSettleTimer);
+    scrollSettleTimer = setTimeout(() => {
+      scrollSettleTimer = 0;
+      runScrollStickyCheck();
+    }, 200);
+  }
+
+  function handleClickSelectionGuard(e) {
+    if (!currentlyApplied || currentConfig.mode === 'dim' || currentConfig.mode === 'invert') return;
+    const clicked = e && e.target && e.target.nodeType === 1 ? e.target : null;
+    if (!clicked) return;
+    // Check clicked item and its row ancestors right after SPA click/route handlers run
+    setTimeout(() => {
+      if (!currentlyApplied || currentConfig.mode === 'dim' || currentConfig.mode === 'invert') return;
+      let node = clicked;
+      let depth = 0;
+      let queued = false;
+      while (node && node.nodeType === 1 && depth < 6) {
+        if (node === document.body || node === document.documentElement) break;
+        try {
+          const cs = getComputedStyle(node);
+          if (cs && isBrightNeutralBg(cs.backgroundColor)) {
+            queueElement(node, true);
+            queued = true;
+          }
+        } catch {}
+        node = node.parentElement;
+        depth++;
+      }
+      if (queued && pendingElements.size > 0) {
+        flushPendingQueue(600);
+      }
+    }, 35);
+  }
+
   function attachHoverGuard() {
     if (hoverGuardAttached) return;
     hoverGuardAttached = true;
     document.addEventListener('pointerover', handleHoverOrFocusIn, { passive: true, capture: true });
     document.addEventListener('focusin', handleHoverOrFocusIn, { passive: true, capture: true });
+    document.addEventListener('click', handleClickSelectionGuard, { passive: true, capture: true });
+    document.addEventListener('scroll', handleScrollGuard, { passive: true, capture: true });
   }
 
   function detachHoverGuard() {
@@ -2390,6 +3018,16 @@
     hoverGuardAttached = false;
     document.removeEventListener('pointerover', handleHoverOrFocusIn, { capture: true });
     document.removeEventListener('focusin', handleHoverOrFocusIn, { capture: true });
+    document.removeEventListener('click', handleClickSelectionGuard, { capture: true });
+    document.removeEventListener('scroll', handleScrollGuard, { capture: true });
+    if (scrollGuardTimer) {
+      clearTimeout(scrollGuardTimer);
+      scrollGuardTimer = 0;
+    }
+    if (scrollSettleTimer) {
+      clearTimeout(scrollSettleTimer);
+      scrollSettleTimer = 0;
+    }
     clearAllHoverOverrides();
   }
 
@@ -2402,7 +3040,7 @@
     setOrRemoveStyle(BASE_STYLE_ID, buildBaseCss(config));
     setOrRemoveStyle(FILTER_STYLE_ID, buildFilterTuningCss(config));
 
-    if (config.mode === 'dim') {
+    if (config.mode === 'dim' || config.mode === 'invert') {
       disconnectAllObservers();
       detachHoverGuard();
       restoreAllElements();
@@ -2482,7 +3120,8 @@
     } else {
       currentlyApplied = false;
       appliedMode = null;
-      html.removeAttribute('data-ar-dm');
+      // Explicitly mark 'off' so darkmode-preload.css's anti-flash black shield (:not([data-ar-dm="off"])) never re-activates!
+      html.setAttribute('data-ar-dm', 'off');
       html.removeAttribute('data-ar-dm-ready');
       html.removeAttribute('data-ar-dm-painted');
       disconnectAllObservers();
@@ -2512,7 +3151,8 @@
 
   function refreshDarkMode() {
     const decision = evaluateShouldApply(currentConfig);
-    applyDarkMode(decision.active, currentConfig);
+    const effectiveCfg = resolveEffectiveConfig(currentConfig);
+    applyDarkMode(decision.active, effectiveCfg);
   }
 
   // Clear any legacy localStorage fast-cache so disabled Dark Mode never leaks onto pages
@@ -2529,7 +3169,8 @@
         ...saved,
         shortcut: { ...DEFAULT_CONFIG.shortcut, ...(saved.shortcut || {}) },
         siteRules: { ...(saved.siteRules || {}) },
-        pageRules: { ...(saved.pageRules || {}) }
+        pageRules: { ...(saved.pageRules || {}) },
+        sitePrefs: { ...(saved.sitePrefs || {}) }
       };
 
       // Check native dark mode once body exists (if not already applied)
@@ -2574,7 +3215,8 @@
           ...next,
           shortcut: { ...DEFAULT_CONFIG.shortcut, ...(next.shortcut || {}) },
           siteRules: { ...(next.siteRules || {}) },
-          pageRules: { ...(next.pageRules || {}) }
+          pageRules: { ...(next.pageRules || {}) },
+          sitePrefs: { ...(next.sitePrefs || {}) }
         };
         refreshDarkMode();
       }
@@ -2671,7 +3313,7 @@
     }
 
     currentConfig = updatedConfig;
-    applyDarkMode(nextActive, updatedConfig);
+    applyDarkMode(nextActive, resolveEffectiveConfig(updatedConfig));
     showToast(nextActive ? `Dark Mode: ON (${mainDomain})` : `Dark Mode: OFF (${mainDomain})`);
 
     try {

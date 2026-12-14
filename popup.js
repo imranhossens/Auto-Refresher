@@ -2088,7 +2088,7 @@ async function initDarkMode() {
   const STORAGE_KEY = "darkModeConfig";
   const DEFAULT_DM_CONFIG = {
     enabled: false,
-    applyAll: false,
+    applyAll: true,
     mode: "smart",
     brightness: 100,
     contrast: 100,
@@ -2098,8 +2098,6 @@ async function initDarkMode() {
     skipNativeDark: true,
     followSystem: false,
     scheduleEnabled: false,
-    scheduleStart: "19:00",
-    scheduleEnd: "07:00",
     shortcut: {
       ctrlKey: false,
       altKey: true,
@@ -2110,14 +2108,16 @@ async function initDarkMode() {
       label: "Alt+Shift+D"
     },
     siteRules: {},
-    pageRules: {}
+    pageRules: {},
+    sitePrefs: {}
   };
 
   const navDot = document.getElementById("nav-darkmode-dot");
   const toggleEnabled = document.getElementById("dm-toggle-enabled");
   const applyAllRow = document.getElementById("dm-apply-all-row");
-  const toggleApplyAll = document.getElementById("dm-toggle-apply-all");
+  const coverageBtns = document.querySelectorAll("#dm-coverage-segmented .seg-btn");
   const currentHostEl = document.getElementById("dm-current-host");
+  const subdomainToggleBtn = document.getElementById("dm-subdomain-toggle");
   const currentPathEl = document.getElementById("dm-current-path");
   const statusPill = document.getElementById("dm-status-pill");
   const btnSiteToggle = document.getElementById("dm-btn-site-toggle");
@@ -2128,10 +2128,10 @@ async function initDarkMode() {
   const ruleNote = document.getElementById("dm-rule-note");
   const btnClearRule = document.getElementById("dm-btn-clear-rule");
 
+  const styleScopeBtn = document.getElementById("dm-style-scope-btn");
   const modeBtns = document.querySelectorAll("#dm-mode-segmented .seg-btn");
   const shortcutBtn = document.getElementById("dm-shortcut-btn");
   const shortcutHint = document.getElementById("dm-shortcut-hint");
-  const btnOpenChromeShortcuts = document.getElementById("dm-open-chrome-shortcuts");
 
   const advHeader = document.getElementById("dm-advanced-header");
   const advChevron = document.getElementById("dm-advanced-chevron");
@@ -2141,26 +2141,21 @@ async function initDarkMode() {
   const sliderBrightness = document.getElementById("dm-slider-brightness");
   const sliderContrast = document.getElementById("dm-slider-contrast");
   const sliderSepia = document.getElementById("dm-slider-sepia");
-  const sliderGrayscale = document.getElementById("dm-slider-grayscale");
   const valBrightness = document.getElementById("dm-val-brightness");
   const valContrast = document.getElementById("dm-val-contrast");
   const valSepia = document.getElementById("dm-val-sepia");
-  const valGrayscale = document.getElementById("dm-val-grayscale");
 
   const toggleSkipNative = document.getElementById("dm-toggle-skip-native");
   const toggleDimImages = document.getElementById("dm-toggle-dim-images");
   const toggleFollowSystem = document.getElementById("dm-toggle-follow-system");
-  const toggleSchedule = document.getElementById("dm-toggle-schedule");
-  const scheduleTimesWrap = document.getElementById("dm-schedule-times");
-  const scheduleStartInput = document.getElementById("dm-schedule-start");
-  const scheduleEndInput = document.getElementById("dm-schedule-end");
 
   const rulesCountEl = document.getElementById("dm-rules-count");
   const rulesListEl = document.getElementById("dm-rules-list");
+  const rulesFilterBtns = document.querySelectorAll("#dm-rules-filter .dm-filter-pill");
   const btnClearAllRules = document.getElementById("dm-btn-clear-all-rules");
   const quickAddInput = document.getElementById("dm-quick-add-input");
+  const quickAddScopeBtn = document.getElementById("dm-quick-add-scope");
   const btnQuickAdd = document.getElementById("dm-btn-quick-add");
-  const quickAddHint = document.getElementById("dm-quick-add-hint");
 
   if (!toggleEnabled) return;
 
@@ -2197,31 +2192,14 @@ async function initDarkMode() {
     return null;
   }
 
-  function clearDomainRules(domain) {
+  function clearSiteRuleOnly(domain) {
     const primary = getMainDomain(domain) || String(domain || "").toLowerCase();
     if (!primary) return;
-    for (const key of Object.keys(config.pageRules || {})) {
-      try {
-        const parsed = new URL(key);
-        if (getMainDomain(parsed.hostname) === primary) {
-          delete config.pageRules[key];
-        }
-      } catch {
-        // Ignore malformed keys
-      }
-    }
     for (const key of Object.keys(config.siteRules || {})) {
       if (getMainDomain(key) === primary || key.toLowerCase() === primary) {
         delete config.siteRules[key];
       }
     }
-  }
-
-  function deactivateEntireDomain(domain) {
-    const primary = getMainDomain(domain) || String(domain || "").toLowerCase();
-    if (!primary) return;
-    clearDomainRules(primary);
-    config.siteRules[primary] = "off";
   }
 
   let config = { ...DEFAULT_DM_CONFIG };
@@ -2233,6 +2211,41 @@ async function initDarkMode() {
   let isSupportedPage = false;
   let isNativeDark = false;
   let isRecordingShortcut = false;
+  let activeRulesFilter = "all"; // 'all' | 'site' | 'page'
+  let quickAddScope = "site"; // 'site' | 'page'
+  let useSubdomainScope = false;
+  let styleScope = "global"; // 'global' | 'site'
+
+  function getActiveDomainTarget() {
+    if (!isSupportedPage) return "";
+    return (useSubdomainScope && hostKey && hostKey !== mainDomain) ? hostKey : mainDomain;
+  }
+
+  function getDisplayedStyleConfig() {
+    const targetDomain = getActiveDomainTarget();
+    if (styleScope === "site" && targetDomain && config.sitePrefs && config.sitePrefs[targetDomain]) {
+      const sp = config.sitePrefs[targetDomain];
+      return {
+        mode: sp.mode || config.mode,
+        brightness: typeof sp.brightness === "number" ? sp.brightness : config.brightness,
+        contrast: typeof sp.contrast === "number" ? sp.contrast : config.contrast,
+        sepia: typeof sp.sepia === "number" ? sp.sepia : config.sepia,
+        dimImages: typeof sp.dimImages === "boolean" ? sp.dimImages : config.dimImages
+      };
+    }
+    return config;
+  }
+
+  function setStyleField(field, value) {
+    const targetDomain = getActiveDomainTarget();
+    if (styleScope === "site" && targetDomain) {
+      if (!config.sitePrefs) config.sitePrefs = {};
+      if (!config.sitePrefs[targetDomain]) config.sitePrefs[targetDomain] = {};
+      config.sitePrefs[targetDomain][field] = value;
+    } else {
+      config[field] = value;
+    }
+  }
 
   async function loadConfig() {
     const res = await chrome.storage.local.get(STORAGE_KEY);
@@ -2240,13 +2253,18 @@ async function initDarkMode() {
     config = {
       ...DEFAULT_DM_CONFIG,
       ...saved,
+      grayscale: 0,
+      scheduleEnabled: false,
       shortcut: { ...DEFAULT_DM_CONFIG.shortcut, ...(saved.shortcut || {}) },
       siteRules: { ...(saved.siteRules || {}) },
-      pageRules: { ...(saved.pageRules || {}) }
+      pageRules: { ...(saved.pageRules || {}) },
+      sitePrefs: { ...(saved.sitePrefs || {}) }
     };
   }
 
   async function saveConfig() {
+    config.grayscale = 0;
+    config.scheduleEnabled = false;
     await chrome.storage.local.set({ [STORAGE_KEY]: config });
     // Ensure instant zero-refresh update on the active tab (even if opened before extension reload)
     try {
@@ -2292,23 +2310,10 @@ async function initDarkMode() {
     }
   }
 
-  function isWithinSchedule(startStr, endStr) {
-    const parseMins = (s) => {
-      const [h, m] = String(s || "00:00").split(":").map(Number);
-      return (isNaN(h) ? 0 : h) * 60 + (isNaN(m) ? 0 : m);
-    };
-    const now = new Date();
-    const cur = now.getHours() * 60 + now.getMinutes();
-    const start = parseMins(startStr);
-    const end = parseMins(endStr);
-    if (start === end) return true;
-    return start < end ? cur >= start && cur < end : cur >= start || cur < end;
-  }
-
-  function computeEffectiveState() {
+  function computeEffectiveState(ignorePageRule = false) {
     if (!config.enabled) return { active: false, source: "disabled" };
     if (!isSupportedPage) return { active: false, source: "unsupported" };
-    if (pageKey && config.pageRules[pageKey]) {
+    if (!ignorePageRule && pageKey && config.pageRules[pageKey]) {
       return { active: config.pageRules[pageKey] === "on", source: "page" };
     }
     const matchedSite = findMatchingSiteRule(config.siteRules, hostKey);
@@ -2317,9 +2322,6 @@ async function initDarkMode() {
     }
     let globalActive = Boolean(config.applyAll);
     if (!globalActive && config.followSystem && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-      globalActive = true;
-    }
-    if (!globalActive && config.scheduleEnabled && isWithinSchedule(config.scheduleStart, config.scheduleEnd)) {
       globalActive = true;
     }
     if (globalActive && config.skipNativeDark && isNativeDark) {
@@ -2333,12 +2335,27 @@ async function initDarkMode() {
     if (applyAllRow) {
       applyAllRow.classList.toggle("hidden", !config.enabled);
     }
-    if (toggleApplyAll) {
-      toggleApplyAll.checked = Boolean(config.applyAll);
+    coverageBtns.forEach((btn) => {
+      const isAll = btn.dataset.dmCoverage === "all";
+      btn.classList.toggle("active", Boolean(config.applyAll) === isAll);
+    });
+
+    // Theme Style & Display controls reflect either Global or Per-Site preset
+    const targetDomain = getActiveDomainTarget();
+    const hasCustomSitePrefs = Boolean(targetDomain && config.sitePrefs && config.sitePrefs[targetDomain]);
+    if (styleScopeBtn) {
+      const canUseSiteScope = Boolean(config.enabled && isSupportedPage && targetDomain);
+      styleScopeBtn.classList.toggle("hidden", !canUseSiteScope);
+      if (canUseSiteScope) {
+        styleScopeBtn.textContent = styleScope === "site"
+          ? `For ${targetDomain}`
+          : (hasCustomSitePrefs ? "Global (Custom)" : "Global");
+        styleScopeBtn.classList.toggle("is-page", styleScope === "site");
+      }
     }
 
-    // Mode buttons (map legacy 'amoled' to 'smart' Pure Black)
-    const activeMode = config.mode === "amoled" ? "smart" : (config.mode || "smart");
+    const activeStyleCfg = getDisplayedStyleConfig();
+    const activeMode = activeStyleCfg.mode === "amoled" ? "smart" : (activeStyleCfg.mode || "smart");
     modeBtns.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.dmMode === activeMode);
     });
@@ -2347,136 +2364,150 @@ async function initDarkMode() {
     if (!isRecordingShortcut) {
       shortcutBtn.textContent = (config.shortcut && config.shortcut.label) || "Alt+Shift+D";
       shortcutBtn.classList.remove("recording");
-      shortcutHint.textContent = "Click badge to change hotkey";
+      shortcutHint.textContent = "Click badge to record";
     }
 
     // Sliders
-    sliderBrightness.value = config.brightness;
-    sliderContrast.value = config.contrast;
-    sliderSepia.value = config.sepia;
-    sliderGrayscale.value = config.grayscale;
-    valBrightness.textContent = `${config.brightness}%`;
-    valContrast.textContent = `${config.contrast}%`;
-    valSepia.textContent = `${config.sepia}%`;
-    valGrayscale.textContent = `${config.grayscale}%`;
+    sliderBrightness.value = activeStyleCfg.brightness;
+    sliderContrast.value = activeStyleCfg.contrast;
+    sliderSepia.value = activeStyleCfg.sepia;
+    valBrightness.textContent = `${activeStyleCfg.brightness}%`;
+    valContrast.textContent = `${activeStyleCfg.contrast}%`;
+    valSepia.textContent = `${activeStyleCfg.sepia}%`;
 
     // Switches
     toggleSkipNative.checked = config.skipNativeDark !== false;
-    toggleDimImages.checked = Boolean(config.dimImages);
+    toggleDimImages.checked = Boolean(activeStyleCfg.dimImages);
     toggleFollowSystem.checked = Boolean(config.followSystem);
-    toggleSchedule.checked = Boolean(config.scheduleEnabled);
-    scheduleTimesWrap.classList.toggle("hidden", !config.scheduleEnabled);
-    scheduleStartInput.value = config.scheduleStart || "19:00";
-    scheduleEndInput.value = config.scheduleEnd || "07:00";
 
-    // Quick add / exclude input labels
+    // Quick add controls
     const isAutoAll = Boolean(config.enabled && config.applyAll);
+    if (quickAddScopeBtn) {
+      quickAddScopeBtn.textContent = quickAddScope === "page" ? "Page" : "Site";
+      quickAddScopeBtn.classList.toggle("is-page", quickAddScope === "page");
+    }
     if (quickAddInput) {
-      quickAddInput.placeholder = isAutoAll
-        ? "Paste any link or domain to exclude its main domain..."
-        : "Paste any link or domain (auto-uses main domain)...";
+      quickAddInput.placeholder = quickAddScope === "page"
+        ? (isAutoAll ? "Paste page URL to exclude..." : "Paste exact page URL...")
+        : (isAutoAll ? "Paste domain to exclude..." : "Paste domain or URL...");
     }
     if (btnQuickAdd && !btnQuickAdd.dataset.feedback) {
       btnQuickAdd.textContent = isAutoAll ? "Exclude" : "+ Add";
     }
-    if (quickAddHint) {
-      quickAddHint.textContent = isAutoAll
-        ? "Pasting any page URL excludes its entire main domain (all pages & subdomains)."
-        : "Any pasted URL automatically adds its main domain (all pages & subdomains).";
-    }
 
     // Current site / page status
     const effective = computeEffectiveState();
+    const baseWithoutPage = computeEffectiveState(true);
     if (navDot) {
       navDot.classList.toggle("hidden", !config.enabled);
     }
 
     if (!config.enabled) {
-      currentHostEl.textContent = isSupportedPage ? mainDomain : "Dark Mode is Off";
-      currentPathEl.textContent = "Turn on Dark Mode above to convert pages with shortcut or list";
+      currentHostEl.textContent = isSupportedPage ? (targetDomain || mainDomain) : "Dark Mode is Off";
+      currentPathEl.textContent = isSupportedPage ? (pagePath || "/") : "Turn on Dark Mode above to begin";
+      if (subdomainToggleBtn) subdomainToggleBtn.classList.add("hidden");
       statusPill.textContent = "Off";
       statusPill.className = "dm-status-pill";
       btnSiteToggle.disabled = true;
       btnPageToggle.disabled = true;
-      btnSiteToggle.className = "dm-primary-domain-btn";
-      btnPageToggle.className = "dm-scope-btn dm-scope-btn-subtle";
-      btnSiteLabel.textContent = isSupportedPage ? `+ Add ${mainDomain} to Dark Mode` : "Add Main Domain";
-      btnPageLabel.textContent = "Only This Page";
+      btnSiteToggle.className = "dm-scope-btn";
+      btnPageToggle.className = "dm-scope-btn";
+      btnSiteLabel.textContent = "This Site";
+      btnPageLabel.textContent = "This Page";
       btnClearRule.classList.add("hidden");
       ruleFooter.classList.add("hidden");
     } else if (!isSupportedPage) {
       currentHostEl.textContent = "Browser system page";
-      currentPathEl.textContent = "Dark Mode works on regular websites (http/https)";
+      currentPathEl.textContent = "Works on regular websites (http/https)";
+      if (subdomainToggleBtn) subdomainToggleBtn.classList.add("hidden");
       statusPill.textContent = "Unavailable";
       statusPill.className = "dm-status-pill";
       btnSiteToggle.disabled = true;
       btnPageToggle.disabled = true;
-      btnSiteToggle.className = "dm-primary-domain-btn";
-      btnPageToggle.className = "dm-scope-btn dm-scope-btn-subtle";
+      btnSiteToggle.className = "dm-scope-btn";
+      btnPageToggle.className = "dm-scope-btn";
       btnClearRule.classList.add("hidden");
       ruleFooter.classList.add("hidden");
     } else {
-      currentHostEl.textContent = mainDomain;
-      currentPathEl.textContent = hostKey !== mainDomain ? `All pages & subdomains (${hostKey})` : "Covers all pages on this domain";
+      const hasSubdomain = Boolean(hostKey && mainDomain && hostKey !== mainDomain);
+      currentHostEl.textContent = targetDomain || mainDomain;
+      currentPathEl.textContent = pagePath && pagePath !== "/" ? pagePath : (useSubdomainScope ? "Exact subdomain only" : "All pages on domain");
+      if (subdomainToggleBtn) {
+        subdomainToggleBtn.classList.toggle("hidden", !hasSubdomain);
+        if (hasSubdomain) {
+          subdomainToggleBtn.textContent = useSubdomainScope ? "Subdomain" : "Main";
+          subdomainToggleBtn.classList.toggle("is-active", useSubdomainScope);
+        }
+      }
       btnSiteToggle.disabled = false;
       btnPageToggle.disabled = false;
-
-      if (effective.source === "native-dark") {
-        statusPill.textContent = "Native Dark";
-        statusPill.className = "dm-status-pill is-native";
-      } else if (effective.active) {
-        statusPill.textContent = "Active";
-        statusPill.className = "dm-status-pill is-on";
-      } else {
-        statusPill.textContent = "Off";
-        statusPill.className = "dm-status-pill";
-      }
 
       const matchedSite = findMatchingSiteRule(config.siteRules, hostKey);
       const siteRule = matchedSite ? matchedSite.value : null;
       const pageRule = config.pageRules[pageKey];
 
-      btnSiteToggle.className = "dm-primary-domain-btn";
-      btnPageToggle.className = "dm-scope-btn dm-scope-btn-subtle";
-
-      if (effective.active) {
-        btnSiteToggle.classList.add("active-on");
-        btnSiteLabel.textContent = `Turn Off for ${mainDomain}`;
+      if (effective.source === "native-dark") {
+        statusPill.textContent = "Native Dark";
+        statusPill.className = "dm-status-pill is-native";
+      } else if (pageRule === "off") {
+        statusPill.textContent = "Page Off";
+        statusPill.className = "dm-status-pill is-off";
+      } else if (pageRule === "on") {
+        statusPill.textContent = "Page On";
+        statusPill.className = "dm-status-pill is-on";
+      } else if (effective.active) {
+        statusPill.textContent = "Active";
+        statusPill.className = "dm-status-pill is-on";
       } else if (siteRule === "off") {
-        btnSiteToggle.classList.add("active-off");
-        btnSiteLabel.textContent = `Excluded: ${matchedSite.key} (Click to Enable)`;
+        statusPill.textContent = "Excluded";
+        statusPill.className = "dm-status-pill is-off";
       } else {
-        btnSiteLabel.textContent = `+ Add ${mainDomain} to Dark Mode`;
+        statusPill.textContent = "Off";
+        statusPill.className = "dm-status-pill";
       }
 
-      // Removing/deactivating from a page always applies to the entire primary domain,
-      // so hide page-only exclusion when Dark Mode is currently active.
-      if (effective.active) {
-        btnPageToggle.classList.add("hidden");
+      // Site button reflects entire-domain state
+      btnSiteToggle.className = "dm-scope-btn";
+      if (baseWithoutPage.active) {
+        btnSiteToggle.classList.add("active-on");
+        btnSiteLabel.textContent = "Site: ON";
+      } else if (siteRule === "off") {
+        btnSiteToggle.classList.add("active-off");
+        btnSiteLabel.textContent = "Site: OFF";
       } else {
-        btnPageToggle.classList.remove("hidden");
-        if (pageRule === "off") {
-          btnPageToggle.classList.add("active-off");
-          btnPageLabel.textContent = "This Page: OFF";
-        } else {
-          btnPageLabel.textContent = "Only This Page";
-        }
+        btnSiteLabel.textContent = "Enable Site";
+      }
+
+      // Page button reflects per-page override flexibility
+      btnPageToggle.className = "dm-scope-btn";
+      if (pageRule === "on") {
+        btnPageToggle.classList.add("active-on");
+        btnPageLabel.textContent = "Page: ON";
+      } else if (pageRule === "off") {
+        btnPageToggle.classList.add("active-off");
+        btnPageLabel.textContent = "Page: OFF";
+      } else if (effective.active) {
+        btnPageLabel.textContent = "Exclude Page";
+      } else {
+        btnPageLabel.textContent = "Only This Page";
       }
 
       if (pageRule) {
         btnClearRule.classList.remove("hidden");
         ruleFooter.classList.remove("hidden");
-        ruleNote.textContent = `Specific page rule (${pageRule.toUpperCase()})`;
+        ruleNote.textContent = pageRule === "off"
+          ? "Paused on this page only"
+          : "Darkened on this page only";
       } else if (siteRule) {
         btnClearRule.classList.remove("hidden");
         ruleFooter.classList.remove("hidden");
         ruleNote.textContent = siteRule === "off"
-          ? `Excluded for all pages on ${matchedSite.key}`
-          : `Saved for all pages on ${matchedSite.key} (ON)`;
+          ? `Excluded across ${matchedSite.key}`
+          : `Active across ${matchedSite.key}`;
       } else if (effective.source === "global" && config.applyAll) {
         btnClearRule.classList.add("hidden");
         ruleFooter.classList.remove("hidden");
-        ruleNote.textContent = "Auto-applied to all sites & pages";
+        ruleNote.textContent = "Active via All Sites default";
       } else {
         btnClearRule.classList.add("hidden");
         ruleFooter.classList.add("hidden");
@@ -2487,41 +2518,58 @@ async function initDarkMode() {
   }
 
   function renderRulesList() {
-    const entries = [];
+    const allEntries = [];
     for (const [key, val] of Object.entries(config.pageRules || {})) {
-      entries.push({ type: "page", key, val });
+      allEntries.push({ type: "page", key, val });
     }
     for (const [key, val] of Object.entries(config.siteRules || {})) {
-      entries.push({ type: "site", key, val });
+      allEntries.push({ type: "site", key, val });
     }
 
-    rulesCountEl.textContent = String(entries.length);
-    btnClearAllRules.classList.toggle("hidden", entries.length === 0);
+    rulesCountEl.textContent = String(allEntries.length);
+    btnClearAllRules.classList.toggle("hidden", allEntries.length === 0);
+
+    rulesFilterBtns.forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.filter === activeRulesFilter);
+    });
+
+    const filtered = activeRulesFilter === "all"
+      ? allEntries
+      : allEntries.filter((e) => e.type === activeRulesFilter);
+
     rulesListEl.innerHTML = "";
 
-    if (entries.length === 0) {
-      const emptyMsg = config.enabled && config.applyAll
-        ? "All sites are darkened automatically. Excluded domains appear here."
-        : "No saved site or page overrides yet.";
+    if (filtered.length === 0) {
+      const emptyMsg = allEntries.length > 0
+        ? `No ${activeRulesFilter} rules saved.`
+        : (config.enabled && config.applyAll
+          ? "All sites are dark by default. Excluded sites or pages appear here."
+          : "No saved site or page rules yet.");
       rulesListEl.innerHTML = `<li class="dm-rules-empty">${emptyMsg}</li>`;
       return;
     }
 
-    entries.forEach((entry) => {
+    filtered.forEach((entry) => {
       const li = document.createElement("li");
       li.className = "dm-rule-item";
 
       const displayTarget = entry.type === "page" ? entry.key.replace(/^https?:\/\//i, "") : entry.key;
+      const isSub = entry.type === "site" && getMainDomain(entry.key) !== entry.key;
+      const typeLabel = entry.type === "page" ? "Page" : (isSub ? "Subdomain" : "Site");
+      const hasCustomPreset = entry.type === "site" && config.sitePrefs && config.sitePrefs[entry.key];
 
       li.innerHTML = `
         <div class="dm-rule-item-info">
           <span class="dm-rule-item-target" title="${escapeHtml(entry.key)}">${escapeHtml(displayTarget)}</span>
-          <span class="dm-rule-item-type">${entry.type === "page" ? "Specific Page" : "Entire Site"}</span>
+          <div class="dm-rule-meta-row">
+            <span class="dm-rule-item-type">${typeLabel}</span>
+            ${hasCustomPreset ? '<span class="dm-rule-custom-tag">Custom Style</span>' : ''}
+          </div>
         </div>
         <div class="dm-rule-item-right">
           <button type="button" class="dm-rule-state ${entry.val === "on" ? "on" : "off"}" title="Click to toggle ON / OFF">${entry.val === "on" ? "ON" : "OFF"}</button>
-          <button type="button" class="btn-icon-action btn-icon-danger" title="Remove rule">
-            <svg class="svg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="dm-rule-delete-btn" title="Remove rule" aria-label="Remove rule">
+            <svg class="svg-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="3 6 5 6 21 6"></polyline>
               <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
             </svg>
@@ -2533,54 +2581,20 @@ async function initDarkMode() {
       stateBtn.addEventListener("click", async () => {
         const nextVal = entry.val === "on" ? "off" : "on";
         if (entry.type === "page") {
-          if (nextVal === "off") {
-            // Deactivating from a page applies to the entire primary domain
-            try {
-              const entryDomain = getMainDomain(new URL(entry.key).hostname);
-              if (entryDomain) {
-                deactivateEntireDomain(entryDomain);
-              } else {
-                delete config.pageRules[entry.key];
-              }
-            } catch {
-              delete config.pageRules[entry.key];
-            }
-          } else {
-            config.pageRules[entry.key] = "on";
-          }
+          config.pageRules[entry.key] = nextVal;
         } else {
-          const entryDomain = getMainDomain(entry.key) || entry.key;
-          if (nextVal === "off") {
-            deactivateEntireDomain(entryDomain);
-          } else {
-            clearDomainRules(entryDomain);
-            config.siteRules[entryDomain] = "on";
-          }
+          config.siteRules[entry.key] = nextVal;
         }
         await saveConfig();
         renderUI();
       });
 
-      const delBtn = li.querySelector(".btn-icon-danger");
+      const delBtn = li.querySelector(".dm-rule-delete-btn");
       delBtn.addEventListener("click", async () => {
         if (entry.type === "page") {
-          // Removing a page rule applies deactivation across its entire primary domain
-          try {
-            const entryDomain = getMainDomain(new URL(entry.key).hostname);
-            if (entryDomain) {
-              if (config.applyAll) {
-                deactivateEntireDomain(entryDomain);
-              } else {
-                clearDomainRules(entryDomain);
-              }
-            } else {
-              delete config.pageRules[entry.key];
-            }
-          } catch {
-            delete config.pageRules[entry.key];
-          }
+          delete config.pageRules[entry.key];
         } else {
-          clearDomainRules(entry.key);
+          delete config.siteRules[entry.key];
         }
         await saveConfig();
         renderUI();
@@ -2598,24 +2612,55 @@ async function initDarkMode() {
     renderUI();
   });
 
-  if (toggleApplyAll) {
-    toggleApplyAll.addEventListener("change", async () => {
-      config.applyAll = toggleApplyAll.checked;
+  coverageBtns.forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      config.applyAll = btn.dataset.dmCoverage === "all";
       await saveConfig();
+      renderUI();
+    });
+  });
+
+  if (subdomainToggleBtn) {
+    subdomainToggleBtn.addEventListener("click", () => {
+      useSubdomainScope = !useSubdomainScope;
+      renderUI();
+    });
+  }
+
+  if (styleScopeBtn) {
+    styleScopeBtn.addEventListener("click", () => {
+      styleScope = styleScope === "site" ? "global" : "site";
       renderUI();
     });
   }
 
   btnSiteToggle.addEventListener("click", async () => {
-    if (!isSupportedPage || !mainDomain) return;
-    const effective = computeEffectiveState();
-    if (effective.active) {
-      // Deactivating applies to the entire primary domain (all pages & subdomains)
-      deactivateEntireDomain(mainDomain);
+    const targetDomain = getActiveDomainTarget();
+    if (!isSupportedPage || !targetDomain) return;
+    const baseWithoutPage = computeEffectiveState(true);
+    if (baseWithoutPage.active) {
+      if (useSubdomainScope && hostKey !== mainDomain) {
+        delete config.siteRules[hostKey];
+        if (config.pageRules[pageKey] === "on") delete config.pageRules[pageKey];
+        config.siteRules[hostKey] = "off";
+      } else {
+        clearSiteRuleOnly(mainDomain);
+        if (config.pageRules[pageKey] === "on") delete config.pageRules[pageKey];
+        if (config.applyAll || config.followSystem) {
+          config.siteRules[mainDomain] = "off";
+        }
+      }
     } else {
-      clearDomainRules(mainDomain);
-      if (!config.applyAll || effective.source === "native-dark") {
-        config.siteRules[mainDomain] = "on";
+      if (useSubdomainScope && hostKey !== mainDomain) {
+        delete config.siteRules[hostKey];
+        if (config.pageRules[pageKey] === "off") delete config.pageRules[pageKey];
+        config.siteRules[hostKey] = "on";
+      } else {
+        clearSiteRuleOnly(mainDomain);
+        if (config.pageRules[pageKey] === "off") delete config.pageRules[pageKey];
+        if (!config.applyAll || baseWithoutPage.source === "native-dark") {
+          config.siteRules[mainDomain] = "on";
+        }
       }
     }
     await saveConfig();
@@ -2625,11 +2670,20 @@ async function initDarkMode() {
   btnPageToggle.addEventListener("click", async () => {
     if (!isSupportedPage || !pageKey) return;
     const effective = computeEffectiveState();
-    if (effective.active) {
-      // Deactivating from a page always applies to the entire primary domain
-      deactivateEntireDomain(mainDomain);
+    const baseWithoutPage = computeEffectiveState(true);
+    const currentPageRule = config.pageRules[pageKey];
+
+    if (currentPageRule) {
+      // Toggle existing page rule cleanly: if flipping back matches default, remove override
+      const targetVal = currentPageRule === "on" ? "off" : "on";
+      if ((targetVal === "on") === baseWithoutPage.active) {
+        delete config.pageRules[pageKey];
+      } else {
+        config.pageRules[pageKey] = targetVal;
+      }
     } else {
-      config.pageRules[pageKey] = "on";
+      // Create an explicit per-page override opposite to current effective state
+      config.pageRules[pageKey] = effective.active ? "off" : "on";
     }
     await saveConfig();
     renderUI();
@@ -2639,7 +2693,7 @@ async function initDarkMode() {
     if (pageKey && config.pageRules[pageKey]) {
       delete config.pageRules[pageKey];
     } else {
-      clearDomainRules(mainDomain || hostKey);
+      clearSiteRuleOnly(mainDomain || hostKey);
     }
     await saveConfig();
     renderUI();
@@ -2651,6 +2705,20 @@ async function initDarkMode() {
     await saveConfig();
     renderUI();
   });
+
+  rulesFilterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeRulesFilter = btn.dataset.filter || "all";
+      renderRulesList();
+    });
+  });
+
+  if (quickAddScopeBtn) {
+    quickAddScopeBtn.addEventListener("click", () => {
+      quickAddScope = quickAddScope === "site" ? "page" : "site";
+      renderUI();
+    });
+  }
 
   async function handleQuickAdd() {
     if (!quickAddInput) return;
@@ -2664,13 +2732,16 @@ async function initDarkMode() {
       if (!domain || !domain.includes(".")) return;
 
       const isAutoAll = Boolean(config.enabled && config.applyAll);
-      if (isAutoAll) {
-        // Excluding any pasted page URL excludes its entire primary domain
-        deactivateEntireDomain(domain);
+      const ruleVal = isAutoAll ? "off" : "on";
+
+      if (quickAddScope === "page") {
+        let p = parsed.pathname || "/";
+        if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+        const exactPageKey = parsed.origin.toLowerCase() + p;
+        config.pageRules[exactPageKey] = ruleVal;
       } else {
-        // Always add the main domain so all pages and subdomains are covered automatically
-        clearDomainRules(domain);
-        config.siteRules[domain] = "on";
+        clearSiteRuleOnly(domain);
+        config.siteRules[domain] = ruleVal;
       }
 
       quickAddInput.value = "";
@@ -2706,7 +2777,7 @@ async function initDarkMode() {
 
   modeBtns.forEach((btn) => {
     btn.addEventListener("click", async () => {
-      config.mode = btn.dataset.dmMode || "smart";
+      setStyleField("mode", btn.dataset.dmMode || "smart");
       await saveConfig();
       renderUI();
     });
@@ -2774,11 +2845,7 @@ async function initDarkMode() {
     renderUI();
   }, true);
 
-  btnOpenChromeShortcuts.addEventListener("click", () => {
-    chrome.tabs.create({ url: "chrome://extensions/shortcuts" });
-  });
-
-  // Collapsible Fine-Tune & Automation panel
+  // Collapsible Display & Smart Options panel
   advHeader.addEventListener("click", (e) => {
     if (e.target.closest("button")) return;
     const isHidden = advDetails.classList.contains("hidden");
@@ -2788,11 +2855,16 @@ async function initDarkMode() {
 
   btnResetFilters.addEventListener("click", async (e) => {
     e.stopPropagation();
-    config.brightness = 100;
-    config.contrast = 100;
-    config.sepia = 0;
-    config.grayscale = 0;
-    config.mode = "smart";
+    const targetDomain = getActiveDomainTarget();
+    if (styleScope === "site" && targetDomain && config.sitePrefs) {
+      delete config.sitePrefs[targetDomain];
+    } else {
+      config.brightness = 100;
+      config.contrast = 100;
+      config.sepia = 0;
+      config.grayscale = 0;
+      config.mode = "smart";
+    }
     await saveConfig();
     renderUI();
   });
@@ -2800,16 +2872,18 @@ async function initDarkMode() {
   let sliderSaveTimer = null;
   const bindSlider = (el, key, labelEl) => {
     el.addEventListener("input", () => {
-      config[key] = Number(el.value);
-      labelEl.textContent = `${config[key]}%`;
+      const val = Number(el.value);
+      setStyleField(key, val);
+      labelEl.textContent = `${val}%`;
       clearTimeout(sliderSaveTimer);
       sliderSaveTimer = setTimeout(() => {
         saveConfig();
       }, 80);
     });
     el.addEventListener("change", () => {
-      config[key] = Number(el.value);
-      labelEl.textContent = `${config[key]}%`;
+      const val = Number(el.value);
+      setStyleField(key, val);
+      labelEl.textContent = `${val}%`;
       clearTimeout(sliderSaveTimer);
       saveConfig();
     });
@@ -2817,7 +2891,6 @@ async function initDarkMode() {
   bindSlider(sliderBrightness, "brightness", valBrightness);
   bindSlider(sliderContrast, "contrast", valContrast);
   bindSlider(sliderSepia, "sepia", valSepia);
-  bindSlider(sliderGrayscale, "grayscale", valGrayscale);
 
   toggleSkipNative.addEventListener("change", async () => {
     config.skipNativeDark = toggleSkipNative.checked;
@@ -2826,7 +2899,7 @@ async function initDarkMode() {
   });
 
   toggleDimImages.addEventListener("change", async () => {
-    config.dimImages = toggleDimImages.checked;
+    setStyleField("dimImages", toggleDimImages.checked);
     await saveConfig();
   });
 
@@ -2836,25 +2909,14 @@ async function initDarkMode() {
     renderUI();
   });
 
-  toggleSchedule.addEventListener("change", async () => {
-    config.scheduleEnabled = toggleSchedule.checked;
-    await saveConfig();
-    renderUI();
-  });
-
-  scheduleStartInput.addEventListener("change", async () => {
-    config.scheduleStart = scheduleStartInput.value || "19:00";
-    await saveConfig();
-    renderUI();
-  });
-
-  scheduleEndInput.addEventListener("change", async () => {
-    config.scheduleEnd = scheduleEndInput.value || "07:00";
-    await saveConfig();
-    renderUI();
-  });
-
   await Promise.all([loadConfig(), detectCurrentTab()]);
+  if (isSupportedPage && hostKey && hostKey !== mainDomain && (config.siteRules[hostKey] || (config.sitePrefs && config.sitePrefs[hostKey]))) {
+    useSubdomainScope = true;
+  }
+  const initTarget = getActiveDomainTarget();
+  if (initTarget && config.sitePrefs && config.sitePrefs[initTarget]) {
+    styleScope = "site";
+  }
   renderUI();
 }
 
