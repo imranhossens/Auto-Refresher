@@ -904,6 +904,8 @@
       if (el.removeAttribute) {
         el.removeAttribute('data-ar-dm-icon-before');
         el.removeAttribute('data-ar-dm-icon-after');
+        el.removeAttribute('data-ar-dm-bg-before');
+        el.removeAttribute('data-ar-dm-bg-after');
       }
       drainOwnMutationRecords();
     } finally {
@@ -1592,8 +1594,15 @@
     let myBgLum = parentCtx.bgLum;
 
     // Detect CSS mask-image icons (background-color is actually the icon ink color!)
-    const hasMaskIcon = (cs.maskImage && cs.maskImage !== 'none') || (cs.webkitMaskImage && cs.webkitMaskImage !== 'none');
+    // Only treat small icon-sized elements with url() masks as mask icons so large cards using
+    // -webkit-mask-image: radial-gradient(...) for rounded-corner clipping are NOT skipped!
+    const rawMask = (cs.maskImage && cs.maskImage !== 'none') ? cs.maskImage : ((cs.webkitMaskImage && cs.webkitMaskImage !== 'none') ? cs.webkitMaskImage : '');
     const bgRgba = parseRgba(cs.backgroundColor);
+    const hasMaskIcon = Boolean(rawMask && /url\(/i.test(rawMask) && (() => {
+      const mw = parseFloat(cs.width);
+      const mh = parseFloat(cs.height);
+      return (isNaN(mw) || mw <= 72) && (isNaN(mh) || mh <= 72);
+    })());
 
     if (hasMaskIcon) {
       if (bgRgba && bgRgba.a >= 0.05) {
@@ -1604,16 +1613,17 @@
       return;
     }
 
-    // Check background-image (photo vs gradient)
+    // Check background-image (photo vs gradient; handle combined url() + gradient() layers too)
     const isBtn = isInteractiveButtonElement(el);
     const bgImg = cs.backgroundImage;
     const hasPhotoBg = bgImg && bgImg !== 'none' && /url\(/i.test(bgImg);
     const hasGradientBg = bgImg && bgImg !== 'none' && bgImg.includes('gradient(');
 
-    if (hasPhotoBg) {
+    if (hasPhotoBg && !hasGradientBg) {
       // Element has a background image/pattern: probe graphic illustrations
       ensureBgImageGraphicVisibility(el, bgImg, false, cs);
-    } else if (hasGradientBg) {
+    }
+    if (hasGradientBg) {
       const gradRes = transformGradientBackground(bgImg, isAmoled, isBtn);
       if (gradRes) {
         if (gradRes.css) {
@@ -1732,6 +1742,25 @@
       const needsEdgeRing = Boolean(flattenedLightSurface && !hasVisibleBorder && (isElevatedUi || cs.position === 'fixed' || cs.position === 'absolute'));
       const nextShadow = transformBoxShadow(cs.boxShadow, needsEdgeRing);
       if (nextShadow) setTrackedStyle(el, 'box-shadow', nextShadow);
+    }
+
+    // Darken large bright ::before / ::after card backdrop overlays (e.g. position:absolute inset:0 white cards)
+    if (tag === 'DIV' || tag === 'A' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'LI' || tag === 'BUTTON') {
+      const checkPseudoBackdrop = (pseudoName, attrName) => {
+        try {
+          const pcs = getComputedStyle(el, pseudoName);
+          if (!pcs || pcs.content === 'none' || pcs.content === 'normal') return;
+          if (!isBrightNeutralBg(pcs.backgroundColor)) return;
+          const pw = parseFloat(pcs.width) || 0;
+          const ph = parseFloat(pcs.height) || 0;
+          if (pw >= 60 || ph >= 40 || pcs.position === 'absolute') {
+            el.setAttribute(attrName, '1');
+            modifiedElements.add(el);
+          }
+        } catch {}
+      };
+      checkPseudoBackdrop('::before', 'data-ar-dm-bg-before');
+      checkPseudoBackdrop('::after', 'data-ar-dm-bg-after');
     }
 
     // Inspect ::before / ::after pseudo-element icons on buttons, icon tags & small icon wrappers (e.g. Gmail GM3 rail/checkboxes)
@@ -2233,6 +2262,13 @@
       [data-ar-dm-hover-after="1"]::after {
         background-color: transparent !important;
       }
+      /* Darken large bright ::before / ::after card backdrop pseudo-elements */
+      [data-ar-dm-bg-before="1"]::before {
+        background-color: ${isPureBlack ? '#0e1016' : '#1b1d24'} !important;
+      }
+      [data-ar-dm-bg-after="1"]::after {
+        background-color: ${isPureBlack ? '#0e1016' : '#1b1d24'} !important;
+      }
       /* Ensure dark monochrome pseudo-element icons & CSS border carets stay crisp on dark surfaces */
       [data-ar-dm-icon-before="1"]::before {
         filter: invert(1) brightness(1.18) !important;
@@ -2248,13 +2284,26 @@
       }
       input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="submit"]):not([type="button"]):not([type="reset"]),
       textarea,
-      select {
+      select,
+      [contenteditable="true"],
+      [role="textbox"] {
         color: ${textMain} !important;
+        color-scheme: dark !important;
         border-color: ${borderSubtle} !important;
         caret-color: #60a5fa !important;
       }
-      select {
+      select,
+      textarea {
         background-color: ${bgInput} !important;
+      }
+      input:-webkit-autofill,
+      input:-webkit-autofill:hover,
+      input:-webkit-autofill:focus,
+      textarea:-webkit-autofill,
+      select:-webkit-autofill {
+        -webkit-box-shadow: 0 0 0 1000px ${bgInput} inset !important;
+        -webkit-text-fill-color: ${textMain} !important;
+        transition: background-color 5000s ease-in-out 0s !important;
       }
       option,
       optgroup {
@@ -2907,6 +2956,21 @@
           const needAfter = Boolean(afterCs && afterCs.content !== 'none' && isBrightNeutralBg(afterCs.backgroundColor));
 
           if (needBg || needBefore || needAfter) {
+            // If an editable text box (input/textarea/contenteditable/textbox) or its wrapper turned bright,
+            // darken it permanently via the tracked engine so it doesn't revert to white on pointerleave!
+            const isEditableField = node.tagName === 'INPUT' || node.tagName === 'TEXTAREA' || node.tagName === 'SELECT' ||
+              node.isContentEditable || (node.getAttribute && node.getAttribute('role') === 'textbox');
+            const isEditableWrapper = depth === 1 && e.target && (
+              e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable ||
+              (e.target.getAttribute && e.target.getAttribute('role') === 'textbox')
+            );
+            if ((isEditableField || isEditableWrapper) && needBg) {
+              queueElement(node, true);
+              flushPendingQueue(100);
+              node = node.parentElement;
+              depth++;
+              continue;
+            }
             hoverRestores.set(node, {
               hasBg: needBg,
               value: needBg ? node.style.getPropertyValue('background-color') : '',
