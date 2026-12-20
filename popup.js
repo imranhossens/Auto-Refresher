@@ -2281,14 +2281,25 @@ async function initDarkMode() {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       activeTab = tab || null;
-      if (tab && tab.url && /^https?:\/\//i.test(tab.url)) {
+      if (tab && tab.url && /^(https?|file):\/\//i.test(tab.url)) {
         const parsed = new URL(tab.url);
-        hostKey = parsed.hostname.toLowerCase();
-        mainDomain = getMainDomain(hostKey) || hostKey;
         let path = parsed.pathname || "/";
         if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
-        pagePath = path;
-        pageKey = parsed.origin.toLowerCase() + path;
+        if (parsed.protocol === "file:") {
+          hostKey = "local-file";
+          mainDomain = "local-file";
+          try {
+            pagePath = decodeURIComponent(path);
+          } catch {
+            pagePath = path;
+          }
+          pageKey = "file://" + path;
+        } else {
+          hostKey = parsed.hostname.toLowerCase();
+          mainDomain = getMainDomain(hostKey) || hostKey;
+          pagePath = path;
+          pageKey = parsed.origin.toLowerCase() + path;
+        }
         isSupportedPage = true;
 
         try {

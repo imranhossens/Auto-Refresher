@@ -704,7 +704,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const tabs = await chrome.tabs.query({});
         await Promise.allSettled(
           tabs
-            .filter((t) => t && t.id && t.url && /^https?:\/\//i.test(t.url))
+            .filter((t) => t && t.id && t.url && /^(https?|file):\/\//i.test(t.url))
             .map((t) => ensureDarkModeOnTab(t.id, false))
         );
         sendResponse({ ok: true });
@@ -725,7 +725,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           tabId = activeTab ? activeTab.id : null;
           tabUrl = activeTab ? activeTab.url : null;
         }
-        if (tabId && tabUrl && /^https?:\/\//i.test(tabUrl)) {
+        if (tabId && tabUrl && /^(https?|file):\/\//i.test(tabUrl)) {
           const res = await toggleDarkModeForTab(tabId, tabUrl);
           sendResponse({ ok: true, active: res.active, domain: res.domain });
         } else {
@@ -1290,7 +1290,8 @@ chrome.commands.onCommand.addListener(async (command) => {
 async function toggleDarkModeForTab(tabId, tabUrl) {
   try {
     const parsed = new URL(tabUrl);
-    const domain = extractMainDomain(parsed.hostname) || parsed.hostname.toLowerCase();
+    const isFileUrl = parsed.protocol === 'file:';
+    const domain = isFileUrl ? 'local-file' : (extractMainDomain(parsed.hostname) || parsed.hostname.toLowerCase());
     const { darkModeConfig = {} } = await chrome.storage.local.get('darkModeConfig');
     if (!darkModeConfig.enabled) {
       return { active: false, domain };
@@ -1300,14 +1301,14 @@ async function toggleDarkModeForTab(tabId, tabUrl) {
 
     let path = parsed.pathname || '/';
     if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
-    const pageKey = parsed.origin.toLowerCase() + path;
+    const pageKey = isFileUrl ? ('file://' + path) : (parsed.origin.toLowerCase() + path);
 
     let currentOn = false;
     if (pageKey in pageRules) {
       currentOn = pageRules[pageKey] === 'on';
     } else if (domain in siteRules) {
       currentOn = siteRules[domain] === 'on';
-    } else if (parsed.hostname.toLowerCase() in siteRules) {
+    } else if (!isFileUrl && parsed.hostname.toLowerCase() in siteRules) {
       currentOn = siteRules[parsed.hostname.toLowerCase()] === 'on';
     } else {
       currentOn = Boolean(darkModeConfig.applyAll);
@@ -1317,7 +1318,8 @@ async function toggleDarkModeForTab(tabId, tabUrl) {
     for (const key of Object.keys(pageRules)) {
       try {
         const p = new URL(key);
-        if (extractMainDomain(p.hostname) === domain) {
+        const pDomain = p.protocol === 'file:' ? 'local-file' : extractMainDomain(p.hostname);
+        if (pDomain === domain) {
           delete pageRules[key];
         }
       } catch {}
@@ -1369,7 +1371,7 @@ const svgProbeCache = new Map();
 async function ensureDarkModeOnTab(tabId, shouldToggle = false) {
   try {
     const tab = await chrome.tabs.get(tabId);
-    if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return;
+    if (!tab || !tab.url || !/^(https?|file):\/\//i.test(tab.url)) return;
 
     try {
       const res = await chrome.tabs.sendMessage(tabId, {
@@ -2255,13 +2257,17 @@ async function runSyncDarkModePreloadScript() {
       const excludeSet = new Set();
       for (const [host, rule] of Object.entries(siteRules)) {
         if (rule === 'off' && host && !host.includes('/') && !host.includes('*')) {
-          excludeSet.add(`*://${host}/*`);
-          excludeSet.add(`*://*.${host}/*`);
+          if (host === 'local-file') {
+            excludeSet.add('file:///*');
+          } else {
+            excludeSet.add(`*://${host}/*`);
+            excludeSet.add(`*://*.${host}/*`);
+          }
         }
       }
       const scriptDef = {
         id: DARKMODE_PRELOAD_ID,
-        matches: ['http://*/*', 'https://*/*'],
+        matches: ['http://*/*', 'https://*/*', 'file:///*'],
         css: ['darkmode-preload.css'],
         runAt: 'document_start',
         allFrames: true,
@@ -2277,12 +2283,16 @@ async function runSyncDarkModePreloadScript() {
     const matchSet = new Set();
     for (const [host, rule] of Object.entries(siteRules)) {
       if (rule === 'on' && host && !host.includes('/') && !host.includes('*')) {
-        matchSet.add(`*://${host}/*`);
-        matchSet.add(`*://*.${host}/*`);
+        if (host === 'local-file') {
+          matchSet.add('file:///*');
+        } else {
+          matchSet.add(`*://${host}/*`);
+          matchSet.add(`*://*.${host}/*`);
+        }
       }
     }
     for (const [pageUrl, rule] of Object.entries(pageRules)) {
-      if (rule === 'on' && /^https?:\/\//i.test(pageUrl)) {
+      if (rule === 'on' && /^(https?|file):\/\//i.test(pageUrl)) {
         matchSet.add(`${pageUrl}*`);
       }
     }

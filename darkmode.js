@@ -178,15 +178,16 @@
 
   function getEffectiveUrlObj() {
     try {
+      if (location.protocol === 'file:') return location;
       if (location.hostname) return location;
       if (window.parent && window.parent !== window) {
         try {
-          if (window.parent.location && window.parent.location.hostname) {
+          if (window.parent.location && (window.parent.location.protocol === 'file:' || window.parent.location.hostname)) {
             return window.parent.location;
           }
         } catch {}
       }
-      if (document.referrer && /^https?:\/\//i.test(document.referrer)) {
+      if (document.referrer && /^(https?|file):\/\//i.test(document.referrer)) {
         return new URL(document.referrer);
       }
     } catch {}
@@ -195,7 +196,9 @@
 
   function getHostKey() {
     try {
-      return (getEffectiveUrlObj().hostname || '').toLowerCase();
+      const u = getEffectiveUrlObj();
+      if (u.protocol === 'file:') return 'local-file';
+      return (u.hostname || '').toLowerCase();
     } catch {
       return '';
     }
@@ -204,9 +207,12 @@
   function getPageKey() {
     try {
       const u = getEffectiveUrlObj();
-      if (!u.origin || u.origin === 'null') return '';
       let path = u.pathname || '/';
       if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
+      if (u.protocol === 'file:') {
+        return 'file://' + path;
+      }
+      if (!u.origin || u.origin === 'null') return '';
       return u.origin.toLowerCase() + path;
     } catch {
       return '';
@@ -3327,7 +3333,27 @@
       });
       document.body.appendChild(toast);
     }
-    toast.textContent = message;
+    toast.textContent = '';
+    const msgStr = String(message || '');
+    const statusMatch = msgStr.match(/\b(ON|OFF)\b/);
+    if (statusMatch && typeof statusMatch.index === 'number') {
+      const idx = statusMatch.index;
+      const word = statusMatch[1];
+      if (idx > 0) {
+        toast.appendChild(document.createTextNode(msgStr.slice(0, idx)));
+      }
+      const badge = document.createElement('span');
+      badge.textContent = word;
+      badge.style.color = word === 'ON' ? '#4ade80' : '#f87171';
+      badge.style.fontWeight = '700';
+      toast.appendChild(badge);
+      const after = msgStr.slice(idx + word.length);
+      if (after) {
+        toast.appendChild(document.createTextNode(after));
+      }
+    } else {
+      toast.textContent = msgStr;
+    }
     requestAnimationFrame(() => {
       toast.style.opacity = '1';
       toast.style.transform = 'translateY(0)';
@@ -3359,7 +3385,8 @@
     for (const key of Object.keys(updatedConfig.pageRules)) {
       try {
         const parsed = new URL(key);
-        if (getMainDomain(parsed.hostname) === mainDomain) {
+        const keyDomain = parsed.protocol === 'file:' ? 'local-file' : getMainDomain(parsed.hostname);
+        if (keyDomain === mainDomain) {
           delete updatedConfig.pageRules[key];
         }
       } catch {}
