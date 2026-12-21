@@ -2900,11 +2900,23 @@
       }
     }
 
-    if (globalActive && config.skipNativeDark && isNativeDark) {
+    if (globalActive && config.skipNativeDark && (isNativeDark || isHeavyNativeDarkSocialHost(hostKey))) {
       return { active: false, source: 'native-dark' };
     }
 
     return { active: globalActive, source: globalActive ? 'global' : 'off' };
+  }
+
+  function isHeavyNativeDarkSocialHost(hostKey) {
+    if (!hostKey) return false;
+    const h = String(hostKey).toLowerCase();
+    return (
+      h === 'linkedin.com' || h.endsWith('.linkedin.com') ||
+      h === 'facebook.com' || h.endsWith('.facebook.com') ||
+      h === 'messenger.com' || h.endsWith('.messenger.com') ||
+      h === 'x.com' || h.endsWith('.x.com') ||
+      h === 'twitter.com' || h.endsWith('.twitter.com')
+    );
   }
 
   // ---- Instant Hover / Focus Guard (Prevents Bright White Hover Squares Over Icons!) ----
