@@ -1867,7 +1867,8 @@ async function initGroups() {
         if (group.links && group.links.length > 0) {
           try {
             const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-            group.links.forEach((l, index) => {
+            const safeLinks = group.links.filter((l) => l && typeof l.url === "string" && /^https?:\/\//i.test(l.url));
+            safeLinks.forEach((l, index) => {
               if (index === 0 && activeTab && activeTab.id) {
                 chrome.tabs.update(activeTab.id, { url: l.url });
               } else {
@@ -1932,7 +1933,7 @@ async function initGroups() {
           let faviconUrl = "";
           try {
             const domain = new URL(link.url).hostname;
-            faviconUrl = `https://www.google.com/s2/favicons?domain=${domain}&sz=32`;
+            faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`;
           } catch (e) {
             faviconUrl = "icons/icon16.png";
           }
@@ -2100,12 +2101,12 @@ async function initDarkMode() {
     scheduleEnabled: false,
     shortcut: {
       ctrlKey: false,
-      altKey: true,
-      shiftKey: true,
-      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: true,
       code: "KeyD",
       key: "D",
-      label: "Alt+Shift+D"
+      label: "Cmd+D"
     },
     siteRules: {},
     pageRules: {},
@@ -2250,16 +2251,25 @@ async function initDarkMode() {
   async function loadConfig() {
     const res = await chrome.storage.local.get(STORAGE_KEY);
     const saved = res[STORAGE_KEY] || {};
+    const shouldMigrateShortcut =
+      !saved.shortcutMigratedToCmdD &&
+      (!saved.shortcut || saved.shortcut.label === "Alt+Shift+D");
     config = {
       ...DEFAULT_DM_CONFIG,
       ...saved,
       grayscale: 0,
       scheduleEnabled: false,
-      shortcut: { ...DEFAULT_DM_CONFIG.shortcut, ...(saved.shortcut || {}) },
+      shortcut: shouldMigrateShortcut
+        ? { ...DEFAULT_DM_CONFIG.shortcut }
+        : { ...DEFAULT_DM_CONFIG.shortcut, ...(saved.shortcut || {}) },
+      shortcutMigratedToCmdD: true,
       siteRules: { ...(saved.siteRules || {}) },
       pageRules: { ...(saved.pageRules || {}) },
       sitePrefs: { ...(saved.sitePrefs || {}) }
     };
+    if (shouldMigrateShortcut) {
+      chrome.storage.local.set({ [STORAGE_KEY]: config }).catch(() => {});
+    }
   }
 
   async function saveConfig() {
@@ -2373,7 +2383,7 @@ async function initDarkMode() {
 
     // Shortcut badge
     if (!isRecordingShortcut) {
-      shortcutBtn.textContent = (config.shortcut && config.shortcut.label) || "Alt+Shift+D";
+      shortcutBtn.textContent = (config.shortcut && config.shortcut.label) || "Cmd+D";
       shortcutBtn.classList.remove("recording");
       shortcutHint.textContent = "Click badge to record";
     }
@@ -2556,7 +2566,10 @@ async function initDarkMode() {
         : (config.enabled && config.applyAll
           ? "All sites are dark by default. Excluded sites or pages appear here."
           : "No saved site or page rules yet.");
-      rulesListEl.innerHTML = `<li class="dm-rules-empty">${emptyMsg}</li>`;
+      const emptyLi = document.createElement("li");
+      emptyLi.className = "dm-rules-empty";
+      emptyLi.textContent = emptyMsg;
+      rulesListEl.appendChild(emptyLi);
       return;
     }
 

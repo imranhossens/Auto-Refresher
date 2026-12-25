@@ -55,7 +55,7 @@ function stopAlarm() {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (sender && sender.id !== chrome.runtime.id) return;
+  if (!sender || sender.id !== chrome.runtime.id) return;
   if (msg.type === "start-alarm-sound") startAlarm();
   if (msg.type === "stop-alarm-sound") stopAlarm();
 });

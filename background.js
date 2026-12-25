@@ -1594,59 +1594,98 @@ function classifyRgbaPixels(data, cw, ch, origW = 0, origH = 0) {
   return { kind: 'normal' };
 }
 
+const inFlightImageProbes = new Map();
+let activeImageProbeCount = 0;
+const imageProbeQueue = [];
+const MAX_CONCURRENT_IMAGE_PROBES = 4;
+
+function runNextImageProbe() {
+  while (activeImageProbeCount < MAX_CONCURRENT_IMAGE_PROBES && imageProbeQueue.length > 0) {
+    const task = imageProbeQueue.shift();
+    activeImageProbeCount++;
+    task().finally(() => {
+      activeImageProbeCount--;
+      runNextImageProbe();
+    });
+  }
+}
+
 async function probeExternalImageKind(url) {
   if (!/^https?:\/\//i.test(url)) return { kind: 'normal' };
+  if (/\.(jpe?g|avif|gif)(\?|#|$)/i.test(url)) return { kind: 'normal' };
   if (svgProbeCache.has(url)) return svgProbeCache.get(url);
+  if (inFlightImageProbes.has(url)) return inFlightImageProbes.get(url);
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) {
-      const def = { kind: 'normal' };
-      svgProbeCache.set(url, def);
-      return def;
-    }
-
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    let result = { kind: 'normal' };
-
-    if (contentType.includes('svg') || /\.svg(\?|#|$)/i.test(url)) {
-      const text = await res.text();
-      const transformed = transformSvgMarkupColors(text);
-      result = transformed || { kind: 'normal' };
-    } else if (
-      contentType.includes('image/png') ||
-      contentType.includes('image/webp') ||
-      contentType.includes('image/gif') ||
-      contentType.includes('image/avif') ||
-      (contentType.includes('image/') && !contentType.includes('jpeg') && !contentType.includes('jpg'))
-    ) {
-      const blob = await res.blob();
-      if (blob.size > 0 && blob.size <= 3 * 1024 * 1024 && typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function') {
-        const bmp = await createImageBitmap(blob);
-        const cw = Math.min(40, Math.max(1, bmp.width));
-        const ch = Math.min(40, Math.max(1, bmp.height));
-        const canvas = new OffscreenCanvas(cw, ch);
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(bmp, 0, 0, cw, ch);
-          const data = ctx.getImageData(0, 0, cw, ch).data;
-          result = classifyRgbaPixels(data, cw, ch, bmp.width, bmp.height);
+  const promise = new Promise((resolve) => {
+    const exec = async () => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        const res = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!res.ok) {
+          const def = { kind: 'normal' };
+          svgProbeCache.set(url, def);
+          resolve(def);
+          return;
         }
-        if (bmp.close) bmp.close();
-      }
-    }
 
-    if (svgProbeCache.size > 500) svgProbeCache.clear();
-    svgProbeCache.set(url, result);
-    return result;
-  } catch {
-    const def = { kind: 'normal' };
-    svgProbeCache.set(url, def);
-    return def;
-  }
+        const contentLength = parseInt(res.headers.get('content-length') || '0', 10);
+        if (contentLength > 350 * 1024) {
+          // Large photo/asset, never a monochrome icon
+          const def = { kind: 'normal' };
+          svgProbeCache.set(url, def);
+          resolve(def);
+          return;
+        }
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        let result = { kind: 'normal' };
+
+        if (contentType.includes('svg') || /\.svg(\?|#|$)/i.test(url)) {
+          const text = await res.text();
+          const transformed = transformSvgMarkupColors(text);
+          result = transformed || { kind: 'normal' };
+        } else if (
+          contentType.includes('image/png') ||
+          contentType.includes('image/webp') ||
+          (contentType.includes('image/') && !contentType.includes('jpeg') && !contentType.includes('jpg') && !contentType.includes('gif') && !contentType.includes('avif'))
+        ) {
+          const blob = await res.blob();
+          if (blob.size > 0 && blob.size <= 350 * 1024 && typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function') {
+            const bmp = await createImageBitmap(blob);
+            if (bmp.width <= 320 && bmp.height <= 240) {
+              const cw = Math.min(32, Math.max(1, bmp.width));
+              const ch = Math.min(32, Math.max(1, bmp.height));
+              const canvas = new OffscreenCanvas(cw, ch);
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(bmp, 0, 0, cw, ch);
+                const data = ctx.getImageData(0, 0, cw, ch).data;
+                result = classifyRgbaPixels(data, cw, ch, bmp.width, bmp.height);
+              }
+            }
+            if (bmp.close) bmp.close();
+          }
+        }
+
+        if (svgProbeCache.size > 500) svgProbeCache.clear();
+        svgProbeCache.set(url, result);
+        resolve(result);
+      } catch {
+        const def = { kind: 'normal' };
+        svgProbeCache.set(url, def);
+        resolve(def);
+      } finally {
+        inFlightImageProbes.delete(url);
+      }
+    };
+    imageProbeQueue.push(exec);
+    runNextImageProbe();
+  });
+
+  inFlightImageProbes.set(url, promise);
+  return promise;
 }
 
 // ---- Proactive Cross-Origin CSS Stylesheet Transformer (0ms SPA & Webmail Dark Mode) ----
@@ -2180,29 +2219,44 @@ function buildDarkOverrideFromCssText(cssText, isPureBlack) {
   return parseBlock(len);
 }
 
+const inFlightCssTransforms = new Map();
+
 async function fetchAndTransformExternalCss(url, isPureBlack) {
   if (!/^https?:\/\//i.test(url)) return '';
   const cacheKey = `${isPureBlack ? '1' : '0'}|${url}`;
   if (cssTransformCache.has(cacheKey)) return cssTransformCache.get(cacheKey);
+  if (inFlightCssTransforms.has(cacheKey)) return inFlightCssTransforms.get(cacheKey);
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-    if (!res.ok) {
+  const promise = (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!res.ok) {
+        cssTransformCache.set(cacheKey, '');
+        return '';
+      }
+      const contentLength = parseInt(res.headers.get('content-length') || '0', 10);
+      if (contentLength > 650000) {
+        cssTransformCache.set(cacheKey, '');
+        return '';
+      }
+      const text = await res.text();
+      const transformed = buildDarkOverrideFromCssText(text, isPureBlack);
+      if (cssTransformCache.size > 120) cssTransformCache.clear();
+      cssTransformCache.set(cacheKey, transformed);
+      return transformed;
+    } catch {
       cssTransformCache.set(cacheKey, '');
       return '';
+    } finally {
+      inFlightCssTransforms.delete(cacheKey);
     }
-    const text = await res.text();
-    const transformed = buildDarkOverrideFromCssText(text, isPureBlack);
-    if (cssTransformCache.size > 120) cssTransformCache.clear();
-    cssTransformCache.set(cacheKey, transformed);
-    return transformed;
-  } catch {
-    cssTransformCache.set(cacheKey, '');
-    return '';
-  }
+  })();
+
+  inFlightCssTransforms.set(cacheKey, promise);
+  return promise;
 }
 
 // ---- Dark Mode 0ms Preload Script Registration ----
@@ -2443,13 +2497,13 @@ chrome.runtime.onInstalled.addListener(() => {
 reconcileAllFromSync();
 syncDarkModePreloadScript();
 
-// Automatically notify darkmode.js on EVERY SPA URL change or completed page load
+// Automatically notify darkmode.js on SPA URL changes (page load is already handled by darkmode.js)
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!tab || !tab.url || !/^https?:\/\//i.test(tab.url)) return;
-  if (changeInfo.url || changeInfo.status === 'complete') {
+  if (changeInfo.url) {
     chrome.tabs.sendMessage(tabId, {
       type: 'darkmode-page-navigated',
-      url: changeInfo.url || tab.url,
+      url: changeInfo.url,
       status: changeInfo.status || ''
     }).catch(() => {});
   }

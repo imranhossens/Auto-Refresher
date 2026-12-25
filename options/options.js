@@ -833,7 +833,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             let faviconUrl = "";
             try {
               const domain = new URL(link.url).hostname;
-              faviconUrl = `https://www.google.com/s2/favicons?domain=${domain}&sz=32`;
+              faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`;
             } catch (e) {
               faviconUrl = "../icons/icon16.png";
             }

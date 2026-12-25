@@ -2,12 +2,13 @@
   "manifest_version": 3,
   "name": "Auto Refresh & Tab Reload",
   "version": "1.0.0",
+  "homepage_url": "https://graond.com",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAytx7sXVzCEUhX07fLaWZR9+kb95vKaTUx436R/vuy6dp31TEHYHzsG0tQh2rHgUSb3jYI4ku6Aetuzk2ekCnEWq2Kv1S5gSuz5qOOzfipgSJ1NZ+W9du28OMLSJVFCj1qDKWs7ksJVFL3xdoYX8ACaXmg0jj937gyJvZwvMsnCeM4WuOC8yAaUz7XghWwJLFrkehgaBpR4oEO0eN2Bk1UL0xTqecVLHijgyaKEx+eYcWxAbdpFLooftnpU9qdAcH5KiX6amEB6KJNxmR5u/ZIG4JapwCLj6/RhUHf/DiQfS5brCa1aKycPSCyzpxH14lYiEtRlrM6AxPOTnz7IMoqwIDAQAB",
-  "description": "Auto-refresh specific tabs on custom intervals, specific times, or random ranges. Quickly reload tabs, domains, selected, or left/right tabs.",
+  "description": "Auto-refresh tabs on custom, scheduled, or random intervals, and quickly reload active, domain, selected, or adjacent tabs.",
   "permissions": ["storage", "alarms", "tabs", "scripting", "offscreen", "contextMenus"],
   "host_permissions": ["<all_urls>"],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com https://frontend-cdn.perplexity.ai https://*.perplexity.ai; img-src 'self' data: https:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'"
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'none'"
   },
   "background": {
     "service_worker": "background.js"

@@ -33,12 +33,12 @@
     scheduleEnd: '07:00',
     shortcut: {
       ctrlKey: false,
-      altKey: true,
-      shiftKey: true,
-      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: true,
       code: 'KeyD',
       key: 'D',
-      label: 'Alt+Shift+D'
+      label: 'Cmd+D'
     },
     siteRules: {},
     pageRules: {},
@@ -104,8 +104,39 @@
   const activeObservers = new Set();
   const imgProbeCache = new Map(); // src -> { kind, dataUri } | 'pending'
   const imgProbeWaiters = new Map(); // src -> Set<Element>
+  const sheetRuleCache = new WeakMap(); // CSSStyleSheet -> { isPureBlack, ruleCount, css }
   let styledThisFrame = new WeakSet();
   let styledFrameResetScheduled = false;
+  let sharedProbeCanvas = null;
+  let sharedProbeCtx = null;
+  let isScrolling = false;
+  let scrollStateTimer = 0;
+  let lastNavRescanAt = 0;
+  let pruneScheduled = false;
+  let needsRescanOnVisible = false;
+  let needsSheetSyncOnVisible = false;
+  const parseRgbaCache = new Map();
+
+  function scheduleIdle(fn, timeout = 300) {
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(fn, { timeout });
+    } else {
+      setTimeout(fn, 16);
+    }
+  }
+
+  function schedulePruneDisconnected() {
+    if (pruneScheduled || modifiedElements.size < 2000) return;
+    pruneScheduled = true;
+    scheduleIdle(() => {
+      pruneScheduled = false;
+      for (const el of modifiedElements) {
+        if (!el || !el.isConnected) {
+          modifiedElements.delete(el);
+        }
+      }
+    }, 1000);
+  }
 
   function markStyledThisFrame(el) {
     styledThisFrame.add(el);
@@ -138,6 +169,7 @@
 
   // Batched processing queue: Map<Element, boolean> (value = forceReeval)
   const pendingElements = new Map();
+  const pendingClassChecks = new Set();
   let rafHandle = 0;
   let headObserver = null;
   let rescanDebounceTimer = 0;
@@ -313,6 +345,15 @@
 
   function parseRgba(str) {
     if (!str || str === 'none' || str === 'transparent') return null;
+    const cached = parseRgbaCache.get(str);
+    if (cached !== undefined) return cached;
+    const res = parseRgbaUncached(str);
+    if (parseRgbaCache.size >= 512) parseRgbaCache.clear();
+    parseRgbaCache.set(str, res);
+    return res;
+  }
+
+  function parseRgbaUncached(str) {
     const trimmed = str.trim();
     const lower = trimmed.toLowerCase();
 
@@ -833,6 +874,26 @@
 
   // ---- Inline Style Save / Restore (Zero-Refresh Instant Reversal + Batched Writes) ----
   let batchWrites = null;
+  let batchAttrWrites = null;
+  let pendingIframes = null;
+
+  function setTrackedAttr(el, attrName) {
+    if (!el || !el.setAttribute) return;
+    if (el.getAttribute(attrName) === '1') return;
+    if (batchAttrWrites) {
+      batchAttrWrites.push(el, attrName);
+      modifiedElements.add(el);
+      return;
+    }
+    isInternalMutation = true;
+    try {
+      el.setAttribute(attrName, '1');
+      modifiedElements.add(el);
+      drainOwnMutationRecords();
+    } finally {
+      isInternalMutation = false;
+    }
+  }
 
   function setTrackedStyle(el, prop, value) {
     if (!el || !el.style) return;
@@ -945,6 +1006,8 @@
         if (el.removeAttribute) {
           el.removeAttribute('data-ar-dm-icon-before');
           el.removeAttribute('data-ar-dm-icon-after');
+          el.removeAttribute('data-ar-dm-bg-before');
+          el.removeAttribute('data-ar-dm-bg-after');
         }
       }
       modifiedElements.clear();
@@ -1176,15 +1239,21 @@
   function probeDrawSourceForGraphicVisibility(source, srcW, srcH) {
     try {
       if (!srcW || !srcH) return null;
-      const canvas = document.createElement('canvas');
-      const cw = Math.min(40, Math.max(1, srcW));
-      const ch = Math.min(40, Math.max(1, srcH));
-      canvas.width = cw;
-      canvas.height = ch;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return null;
-      ctx.drawImage(source, 0, 0, cw, ch);
-      const data = ctx.getImageData(0, 0, cw, ch).data;
+      const cw = Math.min(32, Math.max(1, srcW));
+      const ch = Math.min(32, Math.max(1, srcH));
+      if (!sharedProbeCanvas) {
+        sharedProbeCanvas = document.createElement('canvas');
+        sharedProbeCtx = sharedProbeCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (!sharedProbeCtx) return null;
+      if (sharedProbeCanvas.width !== cw || sharedProbeCanvas.height !== ch) {
+        sharedProbeCanvas.width = cw;
+        sharedProbeCanvas.height = ch;
+      } else {
+        sharedProbeCtx.clearRect(0, 0, cw, ch);
+      }
+      sharedProbeCtx.drawImage(source, 0, 0, cw, ch);
+      const data = sharedProbeCtx.getImageData(0, 0, cw, ch).data;
       return classifyCanvasPixels(data, cw, ch, srcW, srcH);
     } catch {
       return null; // CORS-tainted canvas
@@ -1193,7 +1262,7 @@
 
   function probeRemoteImageUrl(el, url, pseudoAttr = null) {
     if (!url || !/^https?:\/\//i.test(url)) return;
-    if (/\.(jpe?g)(\?|#|$)/i.test(url)) return;
+    if (/\.(jpe?g|avif|gif)(\?|#|$)/i.test(url)) return;
 
     const cached = imgProbeCache.get(url);
     if (cached && cached !== 'pending') {
@@ -1238,8 +1307,6 @@
     if (originalImgSrcs.has(img)) return; // Already swapped by us
     const w = img.naturalWidth || img.width || parseFloat(img.getAttribute('width')) || 0;
     const h = img.naturalHeight || img.height || parseFloat(img.getAttribute('height')) || 0;
-    if (w > 900 || h > 900) return;
-
     const src = img.currentSrc || img.src || '';
     if (!src) return;
 
@@ -1257,18 +1324,41 @@
       return;
     }
 
-    // 2. Same-origin / CORS-enabled canvas probe
-    if (img.complete && img.naturalWidth > 0) {
-      const canvasVerdict = probeDrawSourceForGraphicVisibility(img, img.naturalWidth, img.naturalHeight);
-      if (canvasVerdict) {
-        imgProbeCache.set(src, { kind: canvasVerdict });
-        applyGraphicVerdictFilter(img, canvasVerdict);
-        return;
-      }
+    // 2. Fast URL pattern match for known dark monochrome icon assets (zero canvas/network cost!)
+    if (isLikelyDarkMonoIconUrl(src)) {
+      imgProbeCache.set(src, { kind: 'dark-mono' });
+      applyGraphicVerdictFilter(img, 'dark-mono');
+      return;
     }
 
-    // 3. Cross-origin PNG / WebP / SVG / extensionless CDN graphic -> probe via background.js (zero CORS!)
-    probeRemoteImageUrl(img, src);
+    const isSvgUrl = /\.svg(\?|#|$)/i.test(src);
+    // Skip photos, banners, thumbnails, and large raster images (monochrome icons/logos are small or SVG)
+    if (!isSvgUrl) {
+      if (w === 0 || h === 0 || w > 220 || h > 140) return;
+      if (/\.(jpe?g|avif|gif)(\?|#|$)/i.test(src)) return;
+    } else if (w > 480 || h > 320) {
+      return;
+    }
+
+    // 3. Defer canvas pixel probing to idle time so GPU readbacks never stall scrolling or page load
+    scheduleIdle(() => {
+      if (document.hidden || !img.isConnected || !currentlyApplied || currentConfig.mode === 'dim' || originalImgSrcs.has(img)) return;
+      const recheck = imgProbeCache.get(src);
+      if (recheck && recheck !== 'pending') {
+        applyGraphicVerdictFilter(img, recheck.kind, recheck.dataUri);
+        return;
+      }
+      if (!isSvgUrl && img.complete && img.naturalWidth > 0) {
+        const canvasVerdict = probeDrawSourceForGraphicVisibility(img, img.naturalWidth, img.naturalHeight);
+        if (canvasVerdict) {
+          imgProbeCache.set(src, { kind: canvasVerdict });
+          applyGraphicVerdictFilter(img, canvasVerdict);
+          return;
+        }
+      }
+      // 4. Cross-origin small PNG / WebP / SVG icon -> probe via background.js (throttled & cached)
+      probeRemoteImageUrl(img, src);
+    }, 400);
   }
 
   function isLikelyDarkMonoIconUrl(url) {
@@ -1288,8 +1378,9 @@
 
     const w = cs ? parseFloat(cs.width) : NaN;
     const h = cs ? parseFloat(cs.height) : NaN;
-    // Skip huge hero banners; allow 'auto' (NaN) inline icons and elements <= 900px
-    if ((!isNaN(w) && w > 900) || (!isNaN(h) && h > 900)) return;
+    const isSvgUrl = /\.svg(\?|#|$)/i.test(url);
+    // Skip large background photos/banners; only probe small icon/logo elements or SVGs
+    if (!isSvgUrl && ((!isNaN(w) && w > 220) || (!isNaN(h) && h > 140))) return;
     const isSmallIcon = !isNaN(w) && !isNaN(h) && w > 0 && h > 0 && w <= 48 && h <= 48;
 
     // Only skip elements with visible direct text (unless it's a tiny icon button with screen-reader text)
@@ -1315,7 +1406,7 @@
       return;
     }
 
-    if (/^https?:\/\//i.test(url)) {
+    if (/^https?:\/\//i.test(url) && (isSvgUrl || isSmallIcon || (!isNaN(w) && w <= 220 && !isNaN(h) && h <= 140))) {
       probeRemoteImageUrl(el, url);
     }
   }
@@ -1374,7 +1465,7 @@
         syncStylesheetOverrides(doc, isPureBlack);
         attachRootObserver(doc.documentElement);
         queueSubtree(doc.body, false);
-        flushPendingQueue(2500);
+        scheduleFlush();
       } catch {
         // Cross-origin iframe (handled by its own darkmode.js instance)
       }
@@ -1392,9 +1483,13 @@
     const tag = el.tagName;
     if (SKIP_TAGS.has(tag)) return;
 
-    // Handle same-origin / srcdoc / about:blank email viewer iframes synchronously!
+    // Handle same-origin / srcdoc / about:blank email viewer iframes outside Phase 1 reads!
     if (tag === 'IFRAME') {
-      processSameOriginIframe(el, isAmoled);
+      if (pendingIframes) {
+        pendingIframes.push(el);
+      } else {
+        processSameOriginIframe(el, isAmoled);
+      }
       return;
     }
 
@@ -1412,15 +1507,18 @@
       return;
     }
 
-    // Probe 2D/Lottie canvas graphics for dark-mono or semi-transparent dark shapes
+    // Only probe tiny icon-sized canvases during idle time (avoid GPU readback stalls on charts/maps/WebGL)
     if (tag === 'CANVAS') {
       const cw = el.width || 0;
       const ch = el.height || 0;
-      if (cw > 0 && cw <= 900 && ch > 0 && ch <= 900) {
-        const verdict = probeDrawSourceForGraphicVisibility(el, cw, ch);
-        if (verdict && verdict !== 'normal') {
-          applyGraphicVerdictFilter(el, verdict);
-        }
+      if (cw > 0 && cw <= 96 && ch > 0 && ch <= 96) {
+        scheduleIdle(() => {
+          if (document.hidden || !el.isConnected || !currentlyApplied || currentConfig.mode === 'dim') return;
+          const verdict = probeDrawSourceForGraphicVisibility(el, cw, ch);
+          if (verdict && verdict !== 'normal') {
+            applyGraphicVerdictFilter(el, verdict);
+          }
+        }, 400);
       }
       return;
     }
@@ -1750,91 +1848,93 @@
       if (nextShadow) setTrackedStyle(el, 'box-shadow', nextShadow);
     }
 
-    // Darken large bright ::before / ::after card backdrop overlays (e.g. position:absolute inset:0 white cards)
-    if (tag === 'DIV' || tag === 'A' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'LI' || tag === 'BUTTON') {
-      const checkPseudoBackdrop = (pseudoName, attrName) => {
+    // Unified single-pass ::before / ::after inspection (never calls getComputedStyle(el, pseudo) twice,
+    // and skips non-positioned layout divs to avoid heavy Blink pseudo-element style overhead)
+    const isPositioned = cs.position === 'relative' || cs.position === 'absolute' || cs.position === 'fixed' || cs.position === 'sticky';
+    const wantBackdropCheck = isPositioned && (tag === 'DIV' || tag === 'A' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'LI' || tag === 'BUTTON');
+    let wantIconCheck = false;
+    if (!myKeepText || myBgLum <= 0.18) {
+      if (isBtn || tag === 'I' || tag === 'SPAN' || tag === 'A') {
+        wantIconCheck = true;
+      } else if (tag === 'DIV' || tag === 'TD') {
+        const role = el.getAttribute ? el.getAttribute('role') : null;
+        if (role === 'checkbox' || role === 'button') {
+          wantIconCheck = true;
+        } else {
+          const w = parseFloat(cs.width);
+          const h = parseFloat(cs.height);
+          if (!isNaN(w) && w > 0 && w <= 48 && !isNaN(h) && h > 0 && h <= 48) {
+            wantIconCheck = true;
+          }
+        }
+      }
+    }
+
+    if (wantBackdropCheck || wantIconCheck) {
+      const inspectPseudo = (pseudoName, bgAttr, iconAttr) => {
         try {
           const pcs = getComputedStyle(el, pseudoName);
           if (!pcs || pcs.content === 'none' || pcs.content === 'normal') return;
-          if (!isBrightNeutralBg(pcs.backgroundColor)) return;
-          const pw = parseFloat(pcs.width) || 0;
-          const ph = parseFloat(pcs.height) || 0;
-          if (pw >= 60 || ph >= 40 || pcs.position === 'absolute') {
-            el.setAttribute(attrName, '1');
-            modifiedElements.add(el);
-          }
-        } catch {}
-      };
-      checkPseudoBackdrop('::before', 'data-ar-dm-bg-before');
-      checkPseudoBackdrop('::after', 'data-ar-dm-bg-after');
-    }
 
-    // Inspect ::before / ::after pseudo-element icons on buttons, icon tags & small icon wrappers (e.g. Gmail GM3 rail/checkboxes)
-    if (!myKeepText || myBgLum <= 0.18) {
-      const role = el.getAttribute ? el.getAttribute('role') : null;
-      const isSmallIconBox = (tag === 'DIV' || tag === 'TD') && (() => {
-        const w = parseFloat(cs.width);
-        const h = parseFloat(cs.height);
-        return (!isNaN(w) && w > 0 && w <= 48 && !isNaN(h) && h > 0 && h <= 48) || role === 'checkbox' || role === 'button';
-      })();
-      if (isBtn || tag === 'I' || tag === 'SPAN' || tag === 'A' || isSmallIconBox) {
-        const checkPseudoIcon = (pseudoName, attrName) => {
-          try {
-            const pcs = getComputedStyle(el, pseudoName);
-            if (!pcs || pcs.content === 'none' || pcs.content === 'normal') return;
-            const pBgImg = pcs.backgroundImage || '';
-            const pMask = pcs.maskImage || pcs.webkitMaskImage || '';
-            // 1. Dark monochrome url() icon in ::before/::after (instant regex match + universal pixel probe fallback!)
-            if (pBgImg && /url\(/i.test(pBgImg) && !/invert\(/i.test(pcs.filter || '')) {
-              const m = pBgImg.match(/url\(\s*["']?([^"')]+)["']?\s*\)/i);
-              if (m && m[1]) {
-                const pUrl = m[1].trim();
-                if (isLikelyDarkMonoIconUrl(pUrl)) {
-                  el.setAttribute(attrName, '1');
-                  modifiedElements.add(el);
-                  return;
-                }
-                if (/^https?:\/\//i.test(pUrl)) {
-                  probeRemoteImageUrl(el, pUrl, attrName);
-                  return;
-                }
+          if (wantBackdropCheck && isBrightNeutralBg(pcs.backgroundColor)) {
+            const pw = parseFloat(pcs.width) || 0;
+            const ph = parseFloat(pcs.height) || 0;
+            if (pw >= 60 || ph >= 40 || pcs.position === 'absolute') {
+              setTrackedAttr(el, bgAttr);
+            }
+          }
+
+          if (!wantIconCheck || /invert\(/i.test(pcs.filter || '')) return;
+
+          const pBgImg = pcs.backgroundImage || '';
+          const pMask = pcs.maskImage || pcs.webkitMaskImage || '';
+          // 1. Dark monochrome url() icon in ::before/::after
+          if (pBgImg && /url\(/i.test(pBgImg)) {
+            const m = pBgImg.match(/url\(\s*["']?([^"')]+)["']?\s*\)/i);
+            if (m && m[1]) {
+              const pUrl = m[1].trim();
+              if (isLikelyDarkMonoIconUrl(pUrl)) {
+                setTrackedAttr(el, iconAttr);
+                return;
+              }
+              if (/^https?:\/\//i.test(pUrl)) {
+                probeRemoteImageUrl(el, pUrl, iconAttr);
+                return;
               }
             }
-            // 2. Dark CSS mask-image icon in ::before/::after whose background-color wasn't lifted by sheet rules
-            if (pMask && pMask !== 'none' && !/invert\(/i.test(pcs.filter || '')) {
-              const pBg = parseRgba(pcs.backgroundColor);
-              if (pBg && pBg.a >= 0.1) {
-                const { l, chroma } = rgbToHsl(pBg.r, pBg.g, pBg.b);
-                if (chroma < 0.14 && l < 0.45) {
-                  el.setAttribute(attrName, '1');
-                  modifiedElements.add(el);
-                  return;
-                }
+          }
+          // 2. Dark CSS mask-image icon in ::before/::after
+          if (pMask && pMask !== 'none') {
+            const pBg = parseRgba(pcs.backgroundColor);
+            if (pBg && pBg.a >= 0.1) {
+              const { l, chroma } = rgbToHsl(pBg.r, pBg.g, pBg.b);
+              if (chroma < 0.14 && l < 0.45) {
+                setTrackedAttr(el, iconAttr);
+                return;
               }
             }
-            // 3. Zero-size CSS border-triangle caret (e.g. dropdown arrow with border-top: 5px solid #000)
-            if (pcs.width === '0px' && pcs.height === '0px' && !/invert\(/i.test(pcs.filter || '')) {
-              const sides = [pcs.borderTopColor, pcs.borderRightColor, pcs.borderBottomColor, pcs.borderLeftColor];
-              const widths = [pcs.borderTopWidth, pcs.borderRightWidth, pcs.borderBottomWidth, pcs.borderLeftWidth];
-              for (let s = 0; s < 4; s++) {
-                if (widths[s] && widths[s] !== '0px') {
-                  const br = parseRgba(sides[s]);
-                  if (br && br.a >= 0.4) {
-                    const { l, chroma } = rgbToHsl(br.r, br.g, br.b);
-                    if (chroma < 0.14 && l < 0.42) {
-                      el.setAttribute(attrName, '1');
-                      modifiedElements.add(el);
-                      return;
-                    }
+          }
+          // 3. Zero-size CSS border-triangle caret
+          if (pcs.width === '0px' && pcs.height === '0px') {
+            const sides = [pcs.borderTopColor, pcs.borderRightColor, pcs.borderBottomColor, pcs.borderLeftColor];
+            const widths = [pcs.borderTopWidth, pcs.borderRightWidth, pcs.borderBottomWidth, pcs.borderLeftWidth];
+            for (let s = 0; s < 4; s++) {
+              if (widths[s] && widths[s] !== '0px') {
+                const br = parseRgba(sides[s]);
+                if (br && br.a >= 0.4) {
+                  const { l, chroma } = rgbToHsl(br.r, br.g, br.b);
+                  if (chroma < 0.14 && l < 0.42) {
+                    setTrackedAttr(el, iconAttr);
+                    return;
                   }
                 }
               }
             }
-          } catch {}
-        };
-        checkPseudoIcon('::before', 'data-ar-dm-icon-before');
-        checkPseudoIcon('::after', 'data-ar-dm-icon-after');
-      }
+          }
+        } catch {}
+      };
+      inspectPseudo('::before', 'data-ar-dm-bg-before', 'data-ar-dm-icon-before');
+      inspectPseudo('::after', 'data-ar-dm-bg-after', 'data-ar-dm-icon-after');
     }
 
     // Walk & mirror open Shadow DOM (including adoptedStyleSheets) if present
@@ -1882,27 +1982,63 @@
   function flushPendingQueue(syncLimit = 0) {
     if (!currentlyApplied || currentConfig.mode === 'dim') {
       pendingElements.clear();
+      pendingClassChecks.clear();
+      return;
+    }
+    if (document.hidden) {
+      if (pendingElements.size > 0 || pendingClassChecks.size > 0) {
+        needsRescanOnVisible = true;
+      }
       return;
     }
     const isPureBlack = currentConfig.mode !== 'charcoal';
-    const maxTotal = syncLimit > 0 ? syncLimit : 2500;
-    const deadline = performance.now() + (syncLimit > 0 ? 28 : 16);
-    const CHUNK_SIZE = 250;
-    let totalProcessed = 0;
+    const isInitialPaint = syncLimit > 0;
+    // Strict frame-budget caps:
+    // - While actively scrolling: tiny 4ms budget (max 80 nodes) so 60/120fps scrolling never drops frames
+    // - Normal rAF: 8ms budget (max 250 nodes)
+    // - Initial page reveal: 14ms budget (max 600 nodes)
+    const maxBatch = isInitialPaint ? Math.min(syncLimit, 600) : (isScrolling ? 80 : 250);
+    const deadline = performance.now() + (isInitialPaint ? 14 : (isScrolling ? 4 : 8));
 
-    // Process in tight mini-batches (Restore -> Read -> Write) so NO element is ever left
-    // restored to white if the frame deadline is reached!
-    while (pendingElements.size > 0 && totalProcessed < maxTotal) {
-      const chunk = [];
-      for (const [el, forceReeval] of pendingElements) {
-        pendingElements.delete(el);
-        if (!el.isConnected) continue;
-        chunk.push([el, forceReeval]);
-        if (chunk.length >= CHUNK_SIZE) break;
+    // Step 1: Process any deferred class-toggle brightness checks in pure Read phase (no DOM writes yet!)
+    if (pendingClassChecks.size > 0) {
+      let checked = 0;
+      for (const node of pendingClassChecks) {
+        pendingClassChecks.delete(node);
+        if (!node || !node.isConnected) continue;
+        try {
+          const ncs = getComputedStyle(node);
+          if (ncs && isBrightNeutralBg(ncs.backgroundColor)) {
+            pendingElements.set(node, true);
+          }
+        } catch {}
+        checked++;
+        if (checked >= 40 || performance.now() >= deadline) break;
       }
-      if (chunk.length === 0) break;
+    }
 
-      // Phase 0: Restore ONLY elements in this mini-batch that actually need re-evaluation
+    // Step 2: Pull ONE clean batch so Read and Write NEVER interleave within the same frame (zero layout thrashing!)
+    // Cap forceReeval elements per frame to 48 so every restored element is guaranteed to be re-darkened in the same frame!
+    const chunk = [];
+    let forceCount = 0;
+    for (const [el, forceReeval] of pendingElements) {
+      if (forceReeval && forceCount >= 48) continue;
+      pendingElements.delete(el);
+      if (!el.isConnected) continue;
+      if (!forceReeval && originalInlineStyles.has(el)) {
+        if (el.shadowRoot && !observedRoots.has(el.shadowRoot)) {
+          attachRootObserver(el.shadowRoot);
+          queueSubtree(el.shadowRoot, false);
+        }
+        continue;
+      }
+      if (forceReeval) forceCount++;
+      chunk.push([el, forceReeval]);
+      if (chunk.length >= maxBatch) break;
+    }
+
+    if (chunk.length > 0) {
+      // Phase 0: Restore ONLY elements in this batch that actually need re-evaluation
       for (let i = 0; i < chunk.length; i++) {
         const [el, forceReeval] = chunk[i];
         if (forceReeval && originalInlineStyles.has(el)) {
@@ -1910,21 +2046,34 @@
         }
       }
 
-      // Phase 1: Pure reads (getComputedStyle) with writes buffered into batchWrites
+      // Phase 1: Pure reads (getComputedStyle) with ALL style & attribute writes buffered
       const writes = [];
+      const attrWrites = [];
+      const iframes = [];
       batchWrites = writes;
+      batchAttrWrites = attrWrites;
+      pendingIframes = iframes;
       try {
         for (let i = 0; i < chunk.length; i++) {
           try {
             processElement(chunk[i][0], isPureBlack, chunk[i][1]);
           } catch {}
+          // Never abort early if remaining items include forceReeval elements already restored in Phase 0!
+          if (forceCount === 0 && i > 0 && (i & 31) === 0 && performance.now() >= deadline) {
+            for (let j = i + 1; j < chunk.length; j++) {
+              pendingElements.set(chunk[j][0], chunk[j][1]);
+            }
+            break;
+          }
         }
       } finally {
         batchWrites = null;
+        batchAttrWrites = null;
+        pendingIframes = null;
       }
 
-      // Phase 2: Apply all inline style writes for this mini-batch atomically before checking deadline
-      if (writes.length > 0) {
+      // Phase 2: Apply ALL inline style & attribute writes atomically in a single write pass
+      if (writes.length > 0 || attrWrites.length > 0) {
         isInternalMutation = true;
         try {
           for (let i = 0; i < writes.length; i += 3) {
@@ -1934,17 +2083,26 @@
             recordAppliedStyle(targetEl, propName, targetEl.style.getPropertyValue(propName));
             markStyledThisFrame(targetEl);
           }
+          for (let i = 0; i < attrWrites.length; i += 2) {
+            attrWrites[i].setAttribute(attrWrites[i + 1], '1');
+          }
           drainOwnMutationRecords();
         } finally {
           isInternalMutation = false;
         }
       }
 
-      totalProcessed += chunk.length;
-      if (performance.now() >= deadline) break;
+      // Phase 3: Handle any discovered same-origin iframes outside the read pass
+      for (let i = 0; i < iframes.length; i++) {
+        try {
+          processSameOriginIframe(iframes[i], isPureBlack);
+        } catch {}
+      }
     }
 
-    if (pendingElements.size > 0) {
+    schedulePruneDisconnected();
+
+    if (pendingElements.size > 0 || pendingClassChecks.size > 0) {
       scheduleFlush();
     }
   }
@@ -1959,37 +2117,36 @@
 
   // Flicker-free page scan: by default (forceReeval = false) only processes NEW/unprocessed elements
   // so already-darkened inbox chrome & containers never flash white on route changes!
-  function rescanPage(immediateSync = true, forceReeval = false) {
+  function rescanPage(immediateSync = false, forceReeval = false) {
     if (!currentlyApplied || currentConfig.mode === 'dim') return;
     const root = document.body || document.documentElement;
     if (!root) return;
     queueSubtree(root, forceReeval);
-    if (immediateSync) {
-      flushPendingQueue(3000);
+    if (immediateSync && !isScrolling) {
+      flushPendingQueue(600);
     }
   }
 
-  function scheduleDebouncedRescan(delayMs = 16, forceReeval = true) {
+  function scheduleDebouncedRescan(delayMs = 120, forceReeval = false) {
     if (!currentlyApplied || currentConfig.mode === 'dim') return;
     if (rescanDebounceTimer) clearTimeout(rescanDebounceTimer);
     rescanDebounceTimer = setTimeout(() => {
       rescanDebounceTimer = 0;
-      if (forceReeval) {
-        syncStylesheetOverrides(document, currentConfig.mode !== 'charcoal');
-      }
-      rescanPage(true, forceReeval);
+      syncStylesheetOverrides(document, currentConfig.mode !== 'charcoal');
+      rescanPage(false, forceReeval);
     }, delayMs);
   }
 
   function triggerNavigationRescan() {
     if (!currentlyApplied || currentConfig.mode === 'dim') return;
+    const now = performance.now();
+    if (now - lastNavRescanAt < 150) return;
+    lastNavRescanAt = now;
     clearSettleTimers();
     syncStylesheetOverrides(document, currentConfig.mode !== 'charcoal');
-    // Use forceReeval = false so already-dark chrome never flashes white when shifting emails/routes
-    rescanPage(true, false);
-    settleTimers.push(setTimeout(() => rescanPage(true, false), 80));
-    settleTimers.push(setTimeout(() => rescanPage(true, false), 260));
-    settleTimers.push(setTimeout(() => rescanPage(false, false), 650));
+    // Use forceReeval = false and rAF batching so already-dark chrome never flashes or blocks main thread
+    rescanPage(false, false);
+    settleTimers.push(setTimeout(() => rescanPage(false, false), 350));
   }
 
   // ---- Head Stylesheet Observer (catches CSS-in-JS & lazy route CSS chunks) ----
@@ -2000,7 +2157,7 @@
     for (const link of links) {
       if (!link.__arDmLoadBound) {
         link.__arDmLoadBound = true;
-        link.addEventListener('load', () => scheduleDebouncedRescan(16), { once: true });
+        link.addEventListener('load', () => scheduleDebouncedRescan(120, false), { once: true });
       }
     }
   }
@@ -2014,6 +2171,10 @@
 
     headObserver = new MutationObserver((mutations) => {
       if (isInternalMutation || !currentlyApplied || currentConfig.mode === 'dim') return;
+      if (document.hidden) {
+        needsSheetSyncOnVisible = true;
+        return;
+      }
       let stylesheetChanged = false;
       for (const m of mutations) {
         if (m.type === 'childList') {
@@ -2026,19 +2187,21 @@
               stylesheetChanged = true;
               if (!node.__arDmLoadBound) {
                 node.__arDmLoadBound = true;
-                node.addEventListener('load', () => scheduleDebouncedRescan(16, true), { once: true });
+                node.addEventListener('load', () => scheduleDebouncedRescan(120, false), { once: true });
               }
             }
           }
         } else if (m.type === 'characterData') {
           const parent = m.target && m.target.parentNode;
           if (parent && parent.tagName === 'STYLE' && parent.id !== BASE_STYLE_ID && parent.id !== FILTER_STYLE_ID && parent.id !== SHEET_STYLE_ID && !parent.hasAttribute('data-ar-dm-remote-sheet')) {
+            if (parent.sheet) sheetRuleCache.delete(parent.sheet);
             stylesheetChanged = true;
           }
         }
       }
       if (stylesheetChanged) {
-        scheduleDebouncedRescan(16, true);
+        // Mirror new CSS rules via cached syncStylesheetOverrides without stripping & re-walking the entire DOM!
+        scheduleDebouncedRescan(120, false);
       }
     });
 
@@ -2058,8 +2221,13 @@
     const observer = new MutationObserver((mutations) => {
       if (isInternalMutation || !currentlyApplied || currentConfig.mode === 'dim') return;
 
+      // Pause DOM mutation processing in background tabs to prevent battery drain & CPU wakeups
+      if (document.hidden) {
+        needsRescanOnVisible = true;
+        return;
+      }
+
       // Detect SPA route changes even when history.pushState ran in the page's MAIN world
-      // Do NOT return early: process this batch's mutations too (e.g. .selected class added on clicked mail row!)
       if (isTopFrame && location.href !== lastUrl) {
         lastUrl = location.href;
         handleUrlChanged();
@@ -2072,7 +2240,7 @@
             if (node.nodeType !== 1 || node.id === TOAST_ID) continue;
             if (node.tagName === 'STYLE' || (node.tagName === 'LINK' && /stylesheet/i.test(node.rel || ''))) {
               if (node.id !== BASE_STYLE_ID && node.id !== FILTER_STYLE_ID && node.id !== SHEET_STYLE_ID && !node.hasAttribute('data-ar-dm-remote-sheet')) {
-                scheduleDebouncedRescan(16, true);
+                scheduleDebouncedRescan(120, false);
               }
               continue;
             }
@@ -2086,10 +2254,10 @@
           if (target && target.nodeType === 1 && target.id !== TOAST_ID && !SKIP_TAGS.has(target.tagName)) {
             if (target === document.documentElement || target === document.body) {
               if (m.attributeName !== 'style') {
-                scheduleDebouncedRescan(16, false);
+                scheduleDebouncedRescan(120, false);
               }
             } else if (m.attributeName === 'style') {
-              // Guard against microtask loops & ignore non-color style animations (e.g. Gmail progress bar width/transform)
+              // Guard against microtask loops & ignore non-color style animations (e.g. transform/width/opacity)
               if (styledThisFrame.has(target)) continue;
               const st = target.style;
               if (!st) continue;
@@ -2107,7 +2275,7 @@
                 // Newly revealed tooltip / popover / modal shown via inline style (opacity/transform/display)
                 const role = target.getAttribute ? target.getAttribute('role') : null;
                 if (role === 'tooltip' || role === 'menu' || role === 'dialog' || role === 'listbox' || st.visibility === 'visible' || st.opacity === '1') {
-                  queueSubtree(target, false, 80);
+                  queueSubtree(target, false, 60);
                   addedAny = true;
                 }
               }
@@ -2117,46 +2285,38 @@
                 addedAny = true;
               }
             } else if (m.attributeName === 'aria-hidden') {
-              // Never strip already-darkened icons when aria-hidden toggles during scroll; only darken newly revealed nodes
               if (target.getAttribute('aria-hidden') !== 'true') {
-                queueSubtree(target, false, 80);
+                queueSubtree(target, false, 60);
                 addedAny = true;
               }
             } else {
-              // Class / state change: avoid restoring already-darkened containers on scroll (prevents blinking!)
+              // Class / state change: NEVER call getComputedStyle synchronously in MutationObserver!
+              // Defer brightness checks to the rAF read phase so animations & scrolling stay 60/120fps.
               const isStateAttr = m.attributeName !== 'class';
-              const isInteractive = isInteractiveButtonElement(target);
-              if (isStateAttr || isInteractive) {
-                queueSubtree(target, true, 40);
+              if (isStateAttr || isInteractiveButtonElement(target)) {
+                pendingClassChecks.add(target);
+                queueSubtree(target, false, 30);
                 addedAny = true;
               } else {
-                // For container class toggles (e.g. selected mail row or sticky toolbar .is-scrolled),
-                // check target and immediate children for any newly bright background without blinking already-dark nodes!
-                const checkBrightNode = (n) => {
-                  try {
-                    const ncs = getComputedStyle(n);
-                    if (ncs && isBrightNeutralBg(ncs.backgroundColor)) {
-                      queueElement(n, true);
-                    }
-                  } catch {}
-                };
-                checkBrightNode(target);
+                pendingClassChecks.add(target);
                 const kids = target.children;
-                if (kids && kids.length > 0) {
-                  for (let k = 0; k < kids.length && k < 12; k++) {
-                    checkBrightNode(kids[k]);
+                if (kids && kids.length > 0 && kids.length <= 8) {
+                  for (let k = 0; k < kids.length; k++) {
+                    pendingClassChecks.add(kids[k]);
                   }
                 }
-                queueSubtree(target, false, 160);
+                if (!originalInlineStyles.has(target)) {
+                  queueElement(target, false);
+                }
                 addedAny = true;
               }
             }
           }
         }
       }
-      // Flush synchronously inside the microtask BEFORE Chrome paints the frame -> zero white flash!
-      if (addedAny && pendingElements.size > 0) {
-        flushPendingQueue(2500);
+      // Schedule via rAF so MutationObserver NEVER blocks the main thread or causes scroll jank!
+      if (addedAny && (pendingElements.size > 0 || pendingClassChecks.size > 0)) {
+        scheduleFlush();
       }
     });
 
@@ -2164,7 +2324,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'bgcolor', 'hidden', 'open', 'disabled', 'aria-hidden', 'aria-expanded', 'aria-selected', 'aria-pressed', 'aria-current', 'aria-checked', 'data-state', 'data-theme', 'data-active', 'data-selected', 'data-popper-placement', 'data-placement', 'data-open', 'data-visible', 'data-show']
+      attributeFilter: ['class', 'style', 'bgcolor', 'hidden', 'open', 'disabled', 'aria-hidden', 'aria-expanded', 'aria-selected', 'aria-pressed', 'aria-current', 'aria-checked', 'data-state', 'data-theme', 'data-active', 'data-selected', 'data-open', 'data-visible', 'data-show']
     });
     activeObservers.add(observer);
   }
@@ -2185,6 +2345,7 @@
       rafHandle = 0;
     }
     pendingElements.clear();
+    pendingClassChecks.clear();
   }
 
   // ---- Base & Filter Stylesheets ----
@@ -2734,7 +2895,17 @@
       try {
         const rules = sheet.cssRules;
         if (rules && rules.length > 0) {
-          transformCssRulesList(rules, isPureBlack, out, rootCs);
+          const textLen = (owner && owner.tagName === 'STYLE' && owner.textContent) ? owner.textContent.length : -1;
+          const cached = sheetRuleCache.get(sheet);
+          if (cached && cached.isPureBlack === isPureBlack && cached.ruleCount === rules.length && cached.textLen === textLen) {
+            if (cached.css) out.push(cached.css);
+          } else {
+            const sheetOut = [];
+            transformCssRulesList(rules, isPureBlack, sheetOut, rootCs);
+            const sheetCss = sheetOut.join('');
+            sheetRuleCache.set(sheet, { isPureBlack, ruleCount: rules.length, textLen, css: sheetCss });
+            if (sheetCss) out.push(sheetCss);
+          }
         }
       } catch {
         // Cross-origin CDN stylesheet (e.g. Gmail gstatic.com / Outlook CDN) -> transform proactively in background.js!
@@ -2827,14 +2998,13 @@
 
   // ---- Native Dark Mode Detection ----
 
-  function detectNativeDarkMode() {
+  function detectNativeDarkMode(allowProbeWhileApplied = false) {
     try {
       const html = document.documentElement;
       const body = document.body;
       if (!html) return false;
 
-      // Only inspect true native state when our styles aren't overriding body/html
-      if (currentlyApplied) return isNativeDark;
+      if (currentlyApplied && !allowProbeWhileApplied) return isNativeDark;
 
       const metaScheme = document.querySelector('meta[name="color-scheme"]');
       if (metaScheme) {
@@ -2842,23 +3012,44 @@
         if (content === 'dark' || content === 'only dark') return true;
       }
 
+      if (html.hasAttribute('dark')) return true;
+
+      const themeAttr = (
+        html.getAttribute('data-theme') ||
+        html.getAttribute('data-color-mode') ||
+        html.getAttribute('data-bs-theme') ||
+        (body && body.getAttribute('data-theme')) ||
+        ''
+      ).toLowerCase();
+      if (themeAttr === 'dark' || themeAttr === 'night') return true;
+
+      const htmlCls = typeof html.className === 'string' ? html.className : '';
+      const bodyCls = body && typeof body.className === 'string' ? body.className : '';
+      if (/\b(?:dark|theme-dark|dark-theme|dark-mode)\b/i.test(htmlCls) || /\b(?:theme-dark|dark-theme|dark-mode)\b/i.test(bodyCls)) {
+        return true;
+      }
+
       if (body) {
-        const bodyRgba = parseRgba(getComputedStyle(body).backgroundColor);
-        if (bodyRgba && bodyRgba.a >= 0.35) {
-          return relativeLuminance(bodyRgba.r, bodyRgba.g, bodyRgba.b) < 0.16;
+        // Temporarily disable our injected style tags for 1 synchronous read if probing at DOMContentLoaded
+        const baseEl = allowProbeWhileApplied ? document.getElementById(BASE_STYLE_ID) : null;
+        const sheetEl = allowProbeWhileApplied ? document.getElementById(SHEET_STYLE_ID) : null;
+        const baseWasDisabled = baseEl ? baseEl.disabled : false;
+        const sheetWasDisabled = sheetEl ? sheetEl.disabled : false;
+        try {
+          if (baseEl) baseEl.disabled = true;
+          if (sheetEl) sheetEl.disabled = true;
+          const bodyRgba = parseRgba(getComputedStyle(body).backgroundColor);
+          if (bodyRgba && bodyRgba.a >= 0.35) {
+            return relativeLuminance(bodyRgba.r, bodyRgba.g, bodyRgba.b) < 0.16;
+          }
+          const htmlRgba = parseRgba(getComputedStyle(html).backgroundColor);
+          if (htmlRgba && htmlRgba.a >= 0.35) {
+            return relativeLuminance(htmlRgba.r, htmlRgba.g, htmlRgba.b) < 0.16;
+          }
+        } finally {
+          if (baseEl) baseEl.disabled = baseWasDisabled;
+          if (sheetEl) sheetEl.disabled = sheetWasDisabled;
         }
-        const htmlRgba = parseRgba(getComputedStyle(html).backgroundColor);
-        if (htmlRgba && htmlRgba.a >= 0.35) {
-          return relativeLuminance(htmlRgba.r, htmlRgba.g, htmlRgba.b) < 0.16;
-        }
-        const themeAttr = (
-          html.getAttribute('data-theme') ||
-          html.getAttribute('data-color-mode') ||
-          html.getAttribute('data-bs-theme') ||
-          body.getAttribute('data-theme') ||
-          ''
-        ).toLowerCase();
-        if (themeAttr === 'dark' || themeAttr === 'night') return true;
       }
       return false;
     } catch {
@@ -2922,6 +3113,10 @@
   // ---- Instant Hover / Focus Guard (Prevents Bright White Hover Squares Over Icons!) ----
   const hoverRestores = new Map(); // el -> { value, priority }
   let hoverGuardAttached = false;
+  let pendingHoverTarget = null;
+  let hoverRafHandle = 0;
+  let hoverThrottleTimer = 0;
+  let lastHoverCheckAt = 0;
 
   function restoreHoverElement(el) {
     const saved = hoverRestores.get(el);
@@ -2957,34 +3152,37 @@
     return (l > 0.50 && chroma < 0.14) || l > 0.72;
   }
 
-  function handleHoverOrFocusIn(e) {
-    if (!currentlyApplied || currentConfig.mode === 'dim') return;
-    let node = e.target;
-    if (!node || node.nodeType !== 1) return;
+  function processHoverTarget(startTarget) {
+    if (!currentlyApplied || currentConfig.mode === 'dim' || isScrolling) return;
+    let node = startTarget;
+    if (!node || node.nodeType !== 1 || !node.isConnected) return;
     let depth = 0;
-    while (node && node.nodeType === 1 && depth < 4) {
+    while (node && node.nodeType === 1 && depth < 3) {
       if (node === document.body || node === document.documentElement || node.id === TOAST_ID || node.id === OVERLAY_ID) break;
       if (!hoverRestores.has(node) && !SKIP_TAGS.has(node.tagName)) {
         try {
           const cs = getComputedStyle(node);
           const needBg = isBrightNeutralBg(cs.backgroundColor);
-          const beforeCs = getComputedStyle(node, '::before');
-          const afterCs = getComputedStyle(node, '::after');
-          const needBefore = Boolean(beforeCs && beforeCs.content !== 'none' && isBrightNeutralBg(beforeCs.backgroundColor));
-          const needAfter = Boolean(afterCs && afterCs.content !== 'none' && isBrightNeutralBg(afterCs.backgroundColor));
+          const checkPseudo = isInteractiveButtonElement(node) || node.tagName === 'A' || node.tagName === 'I' || node.tagName === 'SPAN';
+          let needBefore = false;
+          let needAfter = false;
+          if (checkPseudo) {
+            const beforeCs = getComputedStyle(node, '::before');
+            const afterCs = getComputedStyle(node, '::after');
+            needBefore = Boolean(beforeCs && beforeCs.content !== 'none' && beforeCs.content !== 'normal' && isBrightNeutralBg(beforeCs.backgroundColor));
+            needAfter = Boolean(afterCs && afterCs.content !== 'none' && afterCs.content !== 'normal' && isBrightNeutralBg(afterCs.backgroundColor));
+          }
 
           if (needBg || needBefore || needAfter) {
-            // If an editable text box (input/textarea/contenteditable/textbox) or its wrapper turned bright,
-            // darken it permanently via the tracked engine so it doesn't revert to white on pointerleave!
             const isEditableField = node.tagName === 'INPUT' || node.tagName === 'TEXTAREA' || node.tagName === 'SELECT' ||
               node.isContentEditable || (node.getAttribute && node.getAttribute('role') === 'textbox');
-            const isEditableWrapper = depth === 1 && e.target && (
-              e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable ||
-              (e.target.getAttribute && e.target.getAttribute('role') === 'textbox')
+            const isEditableWrapper = depth === 1 && startTarget && (
+              startTarget.tagName === 'INPUT' || startTarget.tagName === 'TEXTAREA' || startTarget.isContentEditable ||
+              (startTarget.getAttribute && startTarget.getAttribute('role') === 'textbox')
             );
             if ((isEditableField || isEditableWrapper) && needBg) {
               queueElement(node, true);
-              flushPendingQueue(100);
+              scheduleFlush();
               node = node.parentElement;
               depth++;
               continue;
@@ -3023,39 +3221,66 @@
     }
   }
 
+  function handleHoverOrFocusIn(e) {
+    if (!currentlyApplied || currentConfig.mode === 'dim' || isScrolling) return;
+    const target = e && e.target;
+    if (!target || target.nodeType !== 1) return;
+    pendingHoverTarget = target;
+    if (hoverRafHandle || hoverThrottleTimer) return;
+    const runHover = () => {
+      hoverRafHandle = requestAnimationFrame(() => {
+        hoverRafHandle = 0;
+        lastHoverCheckAt = performance.now();
+        const t = pendingHoverTarget;
+        pendingHoverTarget = null;
+        if (t) processHoverTarget(t);
+      });
+    };
+    const elapsed = performance.now() - lastHoverCheckAt;
+    if (elapsed < 40) {
+      hoverThrottleTimer = setTimeout(() => {
+        hoverThrottleTimer = 0;
+        if (pendingHoverTarget) runHover();
+      }, 40 - elapsed);
+    } else {
+      runHover();
+    }
+  }
+
   let scrollGuardTimer = 0;
   let scrollSettleTimer = 0;
 
   function runScrollStickyCheck() {
-    if (!currentlyApplied || currentConfig.mode === 'dim' || !document.body) return;
+    if (!currentlyApplied || currentConfig.mode === 'dim' || isScrolling || !document.body) return;
     try {
       const candidates = document.body.querySelectorAll('header, nav, [role="toolbar"], [class*="toolbar" i], [class*="header" i], [class*="sticky" i]');
       let queued = false;
-      for (let i = 0; i < candidates.length && i < 36; i++) {
+      for (let i = 0; i < candidates.length && i < 24; i++) {
         const el = candidates[i];
         if (!el || !el.isConnected) continue;
-        const cs = getComputedStyle(el);
-        // Only touch elements that actually turned bright white; never restore already-darkened headers!
-        if (isBrightNeutralBg(cs.backgroundColor)) {
-          queueElement(el, true);
-          queueSubtree(el, false, 120);
-          queued = true;
-        }
+        pendingClassChecks.add(el);
+        queued = true;
       }
-      if (queued && pendingElements.size > 0) {
-        flushPendingQueue(1200);
+      if (queued) {
+        scheduleFlush();
       }
     } catch {}
   }
 
   function handleScrollGuard() {
     if (!currentlyApplied || currentConfig.mode === 'dim') return;
+    isScrolling = true;
+    if (scrollStateTimer) clearTimeout(scrollStateTimer);
+    scrollStateTimer = setTimeout(() => {
+      scrollStateTimer = 0;
+      isScrolling = false;
+    }, 140);
     // Trailing-only settle check prevents mid-scroll layout thrashing and jumping
     if (scrollSettleTimer) clearTimeout(scrollSettleTimer);
     scrollSettleTimer = setTimeout(() => {
       scrollSettleTimer = 0;
       runScrollStickyCheck();
-    }, 200);
+    }, 220);
   }
 
   function handleClickSelectionGuard(e) {
@@ -3068,20 +3293,15 @@
       let node = clicked;
       let depth = 0;
       let queued = false;
-      while (node && node.nodeType === 1 && depth < 6) {
+      while (node && node.nodeType === 1 && depth < 5) {
         if (node === document.body || node === document.documentElement) break;
-        try {
-          const cs = getComputedStyle(node);
-          if (cs && isBrightNeutralBg(cs.backgroundColor)) {
-            queueElement(node, true);
-            queued = true;
-          }
-        } catch {}
+        pendingClassChecks.add(node);
+        queued = true;
         node = node.parentElement;
         depth++;
       }
-      if (queued && pendingElements.size > 0) {
-        flushPendingQueue(600);
+      if (queued) {
+        scheduleFlush();
       }
     }, 35);
   }
@@ -3102,6 +3322,20 @@
     document.removeEventListener('focusin', handleHoverOrFocusIn, { capture: true });
     document.removeEventListener('click', handleClickSelectionGuard, { capture: true });
     document.removeEventListener('scroll', handleScrollGuard, { capture: true });
+    if (hoverRafHandle) {
+      cancelAnimationFrame(hoverRafHandle);
+      hoverRafHandle = 0;
+    }
+    if (hoverThrottleTimer) {
+      clearTimeout(hoverThrottleTimer);
+      hoverThrottleTimer = 0;
+    }
+    pendingHoverTarget = null;
+    isScrolling = false;
+    if (scrollStateTimer) {
+      clearTimeout(scrollStateTimer);
+      scrollStateTimer = 0;
+    }
     if (scrollGuardTimer) {
       clearTimeout(scrollGuardTimer);
       scrollGuardTimer = 0;
@@ -3131,6 +3365,21 @@
       return;
     }
 
+    // Skip heavy DOM observation & walking inside hidden 0x0 tracker/loader sub-frames until visible
+    if (!isTopFrame && window.innerWidth === 0 && window.innerHeight === 0) {
+      html.setAttribute('data-ar-dm-painted', '1');
+      const onReveal = () => {
+        if (window.innerWidth > 0 || window.innerHeight > 0) {
+          window.removeEventListener('resize', onReveal);
+          if (currentlyApplied && currentConfig.mode !== 'dim' && currentConfig.mode !== 'invert') {
+            startDynamicEngine(currentConfig);
+          }
+        }
+      };
+      window.addEventListener('resize', onReveal, { passive: true });
+      return;
+    }
+
     attachHoverGuard();
     const isPureBlack = config.mode !== 'charcoal';
     syncStylesheetOverrides(document, isPureBlack);
@@ -3139,12 +3388,21 @@
       if (!currentlyApplied || currentConfig.mode === 'dim') return;
       const root = document.body || document.documentElement;
       if (!root) return;
+      // Check native dark mode once DOM & stylesheets are ready so native dark sites use 0% CPU!
+      if (currentConfig.skipNativeDark && !isNativeDark) {
+        const decision = evaluateShouldApply(currentConfig);
+        if (decision.source === 'global' && detectNativeDarkMode(true)) {
+          isNativeDark = true;
+          applyDarkMode(false, currentConfig);
+          return;
+        }
+      }
       attachHeadObserver();
       attachRootObserver(document.documentElement);
       syncStylesheetOverrides(document, currentConfig.mode !== 'charcoal');
       queueSubtree(root, false);
-      // Transform the entire visible DOM synchronously in zero-reflow mini-batches, then reveal immediately
-      flushPendingQueue(3000);
+      // Fast initial reveal batch (capped to 14ms / 600 nodes); remaining offscreen nodes finish smoothly via rAF
+      flushPendingQueue(600);
       html.setAttribute('data-ar-dm-painted', '1');
     };
 
@@ -3156,7 +3414,7 @@
       attachRootObserver(document.documentElement);
     }
 
-    // Also rescan once external stylesheets and full page resources finish loading
+    // Rescan once external stylesheets and full page resources finish loading
     if (document.readyState !== 'complete') {
       window.addEventListener('load', () => {
         if (currentlyApplied && currentConfig.mode !== 'dim') {
@@ -3246,14 +3504,23 @@
     try {
       const res = await chrome.storage.local.get(STORAGE_KEY);
       const saved = res[STORAGE_KEY] || {};
+      const shouldMigrateShortcut =
+        !saved.shortcutMigratedToCmdD &&
+        (!saved.shortcut || saved.shortcut.label === 'Alt+Shift+D');
       currentConfig = {
         ...DEFAULT_CONFIG,
         ...saved,
-        shortcut: { ...DEFAULT_CONFIG.shortcut, ...(saved.shortcut || {}) },
+        shortcut: shouldMigrateShortcut
+          ? { ...DEFAULT_CONFIG.shortcut }
+          : { ...DEFAULT_CONFIG.shortcut, ...(saved.shortcut || {}) },
+        shortcutMigratedToCmdD: true,
         siteRules: { ...(saved.siteRules || {}) },
         pageRules: { ...(saved.pageRules || {}) },
         sitePrefs: { ...(saved.sitePrefs || {}) }
       };
+      if (shouldMigrateShortcut) {
+        chrome.storage.local.set({ [STORAGE_KEY]: currentConfig }).catch(() => {});
+      }
 
       // Check native dark mode once body exists (if not already applied)
       const checkNative = () => {
@@ -3269,15 +3536,10 @@
           if (!currentlyApplied) {
             isNativeDark = detectNativeDarkMode();
             refreshDarkMode();
-          } else if (currentConfig.mode !== 'dim') {
-            triggerNavigationRescan();
           }
         }, { once: true });
       } else {
         checkNative();
-        if (currentlyApplied && currentConfig.mode !== 'dim') {
-          triggerNavigationRescan();
-        }
       }
     } catch {
       // Extension context invalidated
@@ -3313,6 +3575,19 @@
       });
     }
   } catch {}
+
+  // Resume cleanly when a background tab becomes visible again
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !currentlyApplied || currentConfig.mode === 'dim' || currentConfig.mode === 'invert') return;
+    if (needsSheetSyncOnVisible) {
+      needsSheetSyncOnVisible = false;
+      syncStylesheetOverrides(document, currentConfig.mode !== 'charcoal');
+    }
+    if (needsRescanOnVisible || pendingElements.size > 0 || pendingClassChecks.size > 0) {
+      needsRescanOnVisible = false;
+      rescanPage(false, false);
+    }
+  });
 
   // ---- Toast Notification ----
 
@@ -3466,7 +3741,8 @@
 
   // Listen for force-sync and navigation messages in ALL frames (including email viewer iframes)
   try {
-    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (!sender || sender.id !== chrome.runtime.id) return;
       if (!msg || !msg.type) return;
       if (msg.type === 'darkmode-force-sync') {
         loadAndApply().then(() => sendResponse({ ok: true, active: currentlyApplied }));
