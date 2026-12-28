@@ -1498,13 +1498,28 @@
       return;
     }
 
-    // Fast skip for already-darkened unchanged elements on SPA navigation rescans
+    // Fast skip for already-darkened unchanged elements on SPA navigation rescans,
+    // UNLESS a lazy stylesheet/class/var later gave this element a bright white background!
     if (!forceReeval && originalInlineStyles.has(el)) {
       if (el.shadowRoot && !observedRoots.has(el.shadowRoot)) {
         attachRootObserver(el.shadowRoot);
         queueSubtree(el.shadowRoot, false);
       }
-      return;
+      const prevApplied = appliedInlineValues.get(el);
+      const hasOurBg = Boolean(prevApplied && prevApplied.has('background-color'));
+      if (hasOurBg) {
+        return;
+      }
+      let lateBrightBg = false;
+      try {
+        const curCs = getComputedStyle(el);
+        if (curCs && isBrightNeutralBg(curCs.backgroundColor)) {
+          lateBrightBg = true;
+        }
+      } catch {}
+      if (!lateBrightBg) {
+        return;
+      }
     }
 
     // Only probe tiny icon-sized canvases during idle time (avoid GPU readback stalls on charts/maps/WebGL)
@@ -1851,7 +1866,7 @@
     // Unified single-pass ::before / ::after inspection (never calls getComputedStyle(el, pseudo) twice,
     // and skips non-positioned layout divs to avoid heavy Blink pseudo-element style overhead)
     const isPositioned = cs.position === 'relative' || cs.position === 'absolute' || cs.position === 'fixed' || cs.position === 'sticky';
-    const wantBackdropCheck = isPositioned && (tag === 'DIV' || tag === 'A' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'LI' || tag === 'BUTTON');
+    const wantBackdropCheck = isPositioned && (tag === 'DIV' || tag === 'A' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'LI' || tag === 'BUTTON' || tag === 'SPAN' || tag === 'HEADER' || tag === 'MAIN' || tag.includes('-'));
     let wantIconCheck = false;
     if (!myKeepText || myBgLum <= 0.18) {
       if (isBtn || tag === 'I' || tag === 'SPAN' || tag === 'A') {
@@ -2761,30 +2776,52 @@
           }
         }
 
-        const bgVal = st.backgroundColor;
-        if (bgVal) {
-          const rgba = parseCssRuleColor(bgVal, rootCs);
+        const rawBgProp = st.backgroundColor || (() => {
+          const shorthand = st.getPropertyValue('background');
+          if (!shorthand || /url\(|gradient\(/i.test(shorthand)) return '';
+          return shorthand.trim();
+        })();
+        if (rawBgProp) {
+          const rgba = parseCssRuleColor(rawBgProp, rootCs);
           if (rgba && rgba.a >= 0.04) {
             if (isMaskIconRule) {
               const nextIcon = transformForegroundColor(rgba, false, 0);
               if (nextIcon) {
-                const imp = st.getPropertyPriority('background-color') ? ' !important' : '';
+                const imp = st.getPropertyPriority('background-color') || st.getPropertyPriority('background') ? ' !important' : '';
                 decls.push(`background-color:${nextIcon}${imp}`);
               }
             } else {
               const { l, chroma } = rgbToHsl(rgba.r, rgba.g, rgba.b);
               if (isHoverRule && ((l > 0.50 && chroma < 0.14) || l > 0.72)) {
-                const imp = st.getPropertyPriority('background-color') ? ' !important' : '';
+                const imp = st.getPropertyPriority('background-color') || st.getPropertyPriority('background') ? ' !important' : '';
                 decls.push(`background-color:rgba(255,255,255,0.09)${imp}`);
               } else {
                 const bgRes = transformBackgroundColor(rgba, isPureBlack, false);
                 if (bgRes.changed && bgRes.css) {
-                  const imp = st.getPropertyPriority('background-color') ? ' !important' : '';
+                  const imp = st.getPropertyPriority('background-color') || st.getPropertyPriority('background') ? ' !important' : '';
                   decls.push(`background-color:${bgRes.css}${imp}`);
                 } else if (bgRes.keepText) {
                   keptVibrantBg = true;
                 }
               }
+            }
+          }
+        }
+
+        // Darken Material 3 / Google OGS / design-system bright surface CSS custom properties
+        for (let pIdx = 0; pIdx < st.length; pIdx++) {
+          const propName = st[pIdx];
+          if (!propName || !propName.startsWith('--')) continue;
+          if (!/(?:surface|background|bg|card|container|sheet|dialog|popover|panel|elevation)/i.test(propName)) continue;
+          if (/(?:on-surface|on-background|text|ink|icon|border|outline|shadow|scrim)/i.test(propName)) continue;
+          const varVal = st.getPropertyValue(propName);
+          const vRgba = parseCssRuleColor(varVal, rootCs);
+          if (!vRgba || vRgba.a < 0.5) continue;
+          const { l, chroma } = rgbToHsl(vRgba.r, vRgba.g, vRgba.b);
+          if ((l > 0.65 && chroma < 0.14) || l > 0.82) {
+            const vRes = transformBackgroundColor(vRgba, isPureBlack, false);
+            if (vRes.changed && vRes.css) {
+              decls.push(`${propName}:${vRes.css}`);
             }
           }
         }
