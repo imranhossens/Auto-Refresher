@@ -170,10 +170,39 @@
   // Batched processing queue: Map<Element, boolean> (value = forceReeval)
   const pendingElements = new Map();
   const pendingClassChecks = new Set();
+  // Universal anti-loop circuit breaker (prevents CPU/heat spikes on ANY domain with CSS animations or framework ping-pong)
+  const elementMutationBudget = new WeakMap(); // Element -> { count, windowStart, cooldownUntil }
   let rafHandle = 0;
+  let flushThrottleTimer = 0;
+  let consecutiveFlushFrames = 0;
+  let lastFlushEndedAt = 0;
+  let lastDebouncedRescanAt = 0;
   let headObserver = null;
   let rescanDebounceTimer = 0;
   let settleTimers = [];
+
+  function shouldThrottleElementMutation(el) {
+    if (!el || el.nodeType !== 1) return true;
+    const now = performance.now();
+    let rec = elementMutationBudget.get(el);
+    if (!rec) {
+      elementMutationBudget.set(el, { count: 1, windowStart: now, cooldownUntil: 0 });
+      return false;
+    }
+    if (now < rec.cooldownUntil) return true;
+    if (now - rec.windowStart > 2000) {
+      rec.count = 1;
+      rec.windowStart = now;
+      return false;
+    }
+    rec.count += 1;
+    if (rec.count > 4) {
+      // Element is mutating in a tight loop (animation / Material ripple / framework state fight) -> cool down 10s
+      rec.cooldownUntil = now + 10000;
+      return true;
+    }
+    return false;
+  }
 
   function clearSettleTimers() {
     for (const t of settleTimers) clearTimeout(t);
@@ -182,6 +211,11 @@
       clearTimeout(rescanDebounceTimer);
       rescanDebounceTimer = 0;
     }
+    if (flushThrottleTimer) {
+      clearTimeout(flushThrottleTimer);
+      flushThrottleTimer = 0;
+    }
+    consecutiveFlushFrames = 0;
   }
 
   const isTopFrame = (() => {
@@ -2053,12 +2087,22 @@
     }
 
     if (chunk.length > 0) {
-      // Phase 0: Restore ONLY elements in this batch that actually need re-evaluation
-      for (let i = 0; i < chunk.length; i++) {
-        const [el, forceReeval] = chunk[i];
-        if (forceReeval && originalInlineStyles.has(el)) {
-          restoreElementStyles(el);
+      // Phase 0: Restore ONLY elements in this batch that actually need re-evaluation (guarded so our own restore never re-triggers MutationObserver!)
+      let didRestoreAny = false;
+      isInternalMutation = true;
+      try {
+        for (let i = 0; i < chunk.length; i++) {
+          const [el, forceReeval] = chunk[i];
+          if (forceReeval && originalInlineStyles.has(el)) {
+            restoreElementStyles(el);
+            didRestoreAny = true;
+          }
         }
+        if (didRestoreAny) {
+          drainOwnMutationRecords();
+        }
+      } finally {
+        isInternalMutation = false;
       }
 
       // Phase 1: Pure reads (getComputedStyle) with ALL style & attribute writes buffered
@@ -2123,10 +2167,28 @@
   }
 
   function scheduleFlush() {
-    if (rafHandle) return;
+    if (rafHandle || flushThrottleTimer) return;
+    const now = performance.now();
+    // If the page is emitting continuous mutations, back off from 60fps rAF to ~12fps so CPU & GPU stay cool
+    if (now - lastFlushEndedAt < 60) {
+      consecutiveFlushFrames++;
+    } else {
+      consecutiveFlushFrames = 0;
+    }
+
+    if (consecutiveFlushFrames >= 8) {
+      flushThrottleTimer = setTimeout(() => {
+        flushThrottleTimer = 0;
+        flushPendingQueue(0);
+        lastFlushEndedAt = performance.now();
+      }, 85);
+      return;
+    }
+
     rafHandle = requestAnimationFrame(() => {
       rafHandle = 0;
       flushPendingQueue(0);
+      lastFlushEndedAt = performance.now();
     });
   }
 
@@ -2142,14 +2204,18 @@
     }
   }
 
-  function scheduleDebouncedRescan(delayMs = 120, forceReeval = false) {
+  function scheduleDebouncedRescan(delayMs = 250, forceReeval = false) {
     if (!currentlyApplied || currentConfig.mode === 'dim') return;
     if (rescanDebounceTimer) clearTimeout(rescanDebounceTimer);
+    // Universal cooldown: never run full-document stylesheet + body rescans more than once per 1.5s
+    const sinceLast = performance.now() - lastDebouncedRescanAt;
+    const effectiveDelay = sinceLast < 1500 ? Math.max(delayMs, 1500 - sinceLast) : Math.max(delayMs, 220);
     rescanDebounceTimer = setTimeout(() => {
       rescanDebounceTimer = 0;
+      lastDebouncedRescanAt = performance.now();
       syncStylesheetOverrides(document, currentConfig.mode !== 'charcoal');
       rescanPage(false, forceReeval);
-    }, delayMs);
+    }, effectiveDelay);
   }
 
   function triggerNavigationRescan() {
@@ -2268,12 +2334,15 @@
           const target = m.target;
           if (target && target.nodeType === 1 && target.id !== TOAST_ID && !SKIP_TAGS.has(target.tagName)) {
             if (target === document.documentElement || target === document.body) {
-              if (m.attributeName !== 'style') {
-                scheduleDebouncedRescan(120, false);
+              // Only rescan root on actual theme/class switches, never on noisy ARIA/data/style toggles
+              if (m.attributeName === 'class' || m.attributeName === 'data-theme') {
+                if (!shouldThrottleElementMutation(target)) {
+                  scheduleDebouncedRescan(300, false);
+                }
               }
             } else if (m.attributeName === 'style') {
-              // Guard against microtask loops & ignore non-color style animations (e.g. transform/width/opacity)
-              if (styledThisFrame.has(target)) continue;
+              // Guard against microtask loops, per-element animation loops & ignore non-color style animations
+              if (styledThisFrame.has(target) || shouldThrottleElementMutation(target)) continue;
               const st = target.style;
               if (!st) continue;
               const prev = appliedInlineValues.get(target);
@@ -2290,32 +2359,32 @@
                 // Newly revealed tooltip / popover / modal shown via inline style (opacity/transform/display)
                 const role = target.getAttribute ? target.getAttribute('role') : null;
                 if (role === 'tooltip' || role === 'menu' || role === 'dialog' || role === 'listbox' || st.visibility === 'visible' || st.opacity === '1') {
-                  queueSubtree(target, false, 60);
+                  queueSubtree(target, false, 40);
                   addedAny = true;
                 }
               }
             } else if (m.attributeName === 'bgcolor') {
-              if (!styledThisFrame.has(target)) {
+              if (!styledThisFrame.has(target) && !shouldThrottleElementMutation(target)) {
                 queueElement(target, true);
                 addedAny = true;
               }
             } else if (m.attributeName === 'aria-hidden') {
-              if (target.getAttribute('aria-hidden') !== 'true') {
-                queueSubtree(target, false, 60);
+              if (target.getAttribute('aria-hidden') !== 'true' && !shouldThrottleElementMutation(target)) {
+                queueSubtree(target, false, 40);
                 addedAny = true;
               }
             } else {
-              // Class / state change: NEVER call getComputedStyle synchronously in MutationObserver!
-              // Defer brightness checks to the rAF read phase so animations & scrolling stay 60/120fps.
+              // Class / state change: rate-limit noisy animated/ripple elements so CPU never spikes on ANY domain
+              if (shouldThrottleElementMutation(target)) continue;
               const isStateAttr = m.attributeName !== 'class';
               if (isStateAttr || isInteractiveButtonElement(target)) {
                 pendingClassChecks.add(target);
-                queueSubtree(target, false, 30);
+                queueSubtree(target, false, 20);
                 addedAny = true;
               } else {
                 pendingClassChecks.add(target);
                 const kids = target.children;
-                if (kids && kids.length > 0 && kids.length <= 8) {
+                if (kids && kids.length > 0 && kids.length <= 6) {
                   for (let k = 0; k < kids.length; k++) {
                     pendingClassChecks.add(kids[k]);
                   }
